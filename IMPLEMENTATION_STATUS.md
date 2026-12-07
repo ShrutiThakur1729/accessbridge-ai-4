@@ -2,7 +2,7 @@
 
 | Phase | Status | Validation gate |
 |---|---|---|
-| 0 Audit/stabilization | Local validation passed | Backend and Android builds passed; 7 regression tests passed; checkpoint push pending |
+| 0 Audit/stabilization | Validated checkpoint pushed | Backend and Android builds passed; 7 regression tests passed; remote SHA verified |
 | 1 BHASHINI | Partial; adapter and gateway ASR implemented | 11 mocked contract tests passed; Android recording/playback and live en/hi/mr validation outstanding |
 | 2 Supabase | Not implemented | Migrations, auth integration, two-user RLS and signed storage tests |
 | 3 Healthcare planner | Generic planner inherited | Schema/ambiguity tests and persisted task recovery |

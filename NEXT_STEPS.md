@@ -1,6 +1,6 @@
 # Next steps
 
-1. Authenticate Git securely with Git Credential Manager or `gh auth login`, then run `git push -u origin feat/accessbridge-completion` from the repository. No force push. Confirm remote SHA before reporting delivery.
+1. Git authentication is repaired and both implementation checkpoints are delivered. For subsequent checkpoints use `git -c credential.https://github.com.useHttpPath=false push` and verify the remote SHA. Never force push.
 2. Finish Phase 1: Android WAV capture/playback, provider-independent speech lifecycle/cancellation, transcription display, automatic explicit native fallback, and separate spoken/detected/response language metadata. See BHASHINI_INTEGRATION.md for tested adapter behavior and remaining gates.
 3. Verify an account-accessible pipeline using replacement credentials from a secure environment, then test real en/hi/mr audio and failure handling. Do not mark mocked provider tests as live verification.
 4. Continue phases 2â€“8 in AUDIT.md order. Authentication, ownership and safety need validation before any patient data or sensitive healthcare transaction.

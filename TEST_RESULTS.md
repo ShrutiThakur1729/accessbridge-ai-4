@@ -12,4 +12,4 @@
 
 - Phase 1 checkpoint: `npm test` passed all 12 tests (11 mocked BHASHINI contract tests and one real local gateway HTTP smoke test). The TypeScript build passed as part of that command.
 - Android language/log changes: `testDebugUnitTest assembleDebug` passed again in 26 seconds (8 executed tasks, 33 up-to-date). Native speech behavior is build-validated only; no physical-device speech test performed.
-- Git delivery: local Phase 0 commit succeeded; push failed due unavailable Git credentials. No remote delivery or merge claimed.
+- Git delivery: authentication repaired through Git Credential Manager device sign-in; Phase 0 and partial Phase 1 checkpoints pushed successfully. Remote SHA verified against local 26fca04e1de0574beb581a62fb1025482a519e94. No merge performed.
