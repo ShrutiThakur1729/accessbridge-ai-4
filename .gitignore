@@ -17,6 +17,7 @@ npm-debug.log
 
 # Android App (Mobile Frontend)
 .gradle/
+.kotlin/
 build/
 captures/
 .externalNativeBuild/

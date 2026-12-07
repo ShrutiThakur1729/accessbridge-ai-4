@@ -1,5 +1,6 @@
 import { ENV } from "../config/env.js";
 import { logger } from "../utils/logger.js";
+import { bhashini, languageCode, SpeechProviderError } from "./bhashiniClient.js";
 
 export class SttError extends Error {
   constructor(public readonly code: "AUDIO_CORRUPT" | "AUDIO_SILENT" | "STT_UNAVAILABLE", message: string) {
@@ -15,9 +16,17 @@ export interface SttResult {
 
 /** HTTP adapter for a Whisper-compatible STT endpoint. Audio stays in memory. */
 export class SttClient {
-  static async transcribe(audio: Buffer, mimeType = "audio/webm"): Promise<SttResult> {
+  static async transcribe(audio: Buffer, mimeType = "audio/webm", spokenLanguage = "en"): Promise<SttResult> {
     if (audio.length < ENV.MIN_AUDIO_BYTES || audio.every((byte) => byte === 0)) {
       throw new SttError("AUDIO_SILENT", "Audio did not contain enough non-silent samples.");
+    }
+    if (process.env.BHASHINI_PIPELINE_ID) {
+      try { return await bhashini.transcribe(audio, languageCode(spokenLanguage), mimeType); }
+      catch (error) {
+        logger.warn({ code: error instanceof SpeechProviderError ? error.code : 'PROVIDER_UNAVAILABLE' }, 'BHASHINI speech failed');
+        // Do not transfer patient audio to another cloud provider without explicit configuration.
+        throw new SttError('STT_UNAVAILABLE', 'BHASHINI unavailable; use device speech recognition.');
+      }
     }
     if (!ENV.STT_URL) {
       throw new SttError("STT_UNAVAILABLE", "Speech-to-text service is not configured.");

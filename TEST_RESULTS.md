@@ -10,3 +10,6 @@
 - Planner API smoke checks: /health HTTP 200 and sensitive purchase /api/v1/plan HTTP 200 HARD_STOP passed outside the sandbox (Windows event-loop sockets were blocked inside).
 - npm audit after compatible updates and unused ts-node-dev removal: zero vulnerabilities across 127 packages.
 
+- Phase 1 checkpoint: `npm test` passed all 12 tests (11 mocked BHASHINI contract tests and one real local gateway HTTP smoke test). The TypeScript build passed as part of that command.
+- Android language/log changes: `testDebugUnitTest assembleDebug` passed again in 26 seconds (8 executed tasks, 33 up-to-date). Native speech behavior is build-validated only; no physical-device speech test performed.
+- Git delivery: local Phase 0 commit succeeded; push failed due unavailable Git credentials. No remote delivery or merge claimed.

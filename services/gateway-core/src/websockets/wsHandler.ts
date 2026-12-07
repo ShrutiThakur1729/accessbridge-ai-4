@@ -336,7 +336,8 @@ export function setupWebSocketServer(wss: WebSocketServer) {
           try {
             const sttResult = await SttClient.transcribe(
               audioBuffer,
-              String(parsedMessage.audio_mime_type || parsedMessage.mime_type || "audio/webm")
+              String(parsedMessage.audio_mime_type || parsedMessage.mime_type || "audio/webm"),
+              String(parsedMessage.spoken_language || parsedMessage.session_language || parsedMessage.language_code || "en")
             );
             parsedMessage.transcript = sttResult.transcript;
             // Explicit client metadata wins when supplied; otherwise preserve the

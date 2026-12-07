@@ -113,7 +113,6 @@ class AccessibilityAgentService : AccessibilityService() {
         voiceAssistantManager = VoiceAssistantManager(
             context = this,
             onSpeechRecognized = { transcript ->
-                Log.d("AccessibilityAgent", "Final Transcript: $transcript")
                 _partialTranscript.value = transcript
                 sendTranscriptToBackend(transcript)
             },
@@ -125,7 +124,6 @@ class AccessibilityAgentService : AccessibilityService() {
                 }
             },
             onPartialResults = { partial ->
-                Log.d("AccessibilityAgent", "Partial Transcript: $partial")
                 _partialTranscript.value = partial
             }
         )
@@ -180,7 +178,7 @@ class AccessibilityAgentService : AccessibilityService() {
                 put("timestamp", System.currentTimeMillis())
             }
             attachScreenContext(payload, screenState)
-            Log.d("AccessibilityAgent", "OFFLINE_MOCK_PAYLOAD:\n${payload.toString(2)}")
+            Log.d("AccessibilityAgent", "Offline DOM capture completed")
         }
     }
 
@@ -196,10 +194,12 @@ class AccessibilityAgentService : AccessibilityService() {
                 put("type", "USER_INTENT")
                 put("task_id", taskId)
                 put("transcript", transcript)
+                put("spoken_language", com.accessbridgeai.data.SessionManager(this@AccessibilityAgentService).selectedLanguage ?: "en")
+                put("session_language", com.accessbridgeai.data.SessionManager(this@AccessibilityAgentService).selectedLanguage ?: "en")
                 put("timestamp", System.currentTimeMillis())
             }
             attachScreenContext(payload, screenState)
-            Log.d("AccessibilityAgent", "Sending Payload: ${payload.toString(2)}")
+            Log.d("AccessibilityAgent", "Sending voice task")
             sendPayload(payload)
         }
     }
@@ -227,7 +227,7 @@ class AccessibilityAgentService : AccessibilityService() {
 
             // 3. Text-to-Speech (TTS) Execution
             if (speechResponse.isNotBlank()) {
-                voiceAssistantManager?.speak(speechResponse)
+                voiceAssistantManager?.speak(speechResponse, json.optString("language_code"))
             }
 
             if (actionType == "FINISH" || actionType == "HARD_STOP" || error == "HARD_STOP" || isCompleted) {
@@ -895,7 +895,7 @@ class AccessibilityAgentService : AccessibilityService() {
             }
             attachScreenContext(payload, screenState)
             
-            Log.d("AccessibilityAgent", "Dispatching Feedback Loop: ${payload.toString(2)}")
+            Log.d("AccessibilityAgent", "Dispatching execution feedback")
             val sendSuccess = webSocketManager?.sendPayload(payload) ?: false
             if (!sendSuccess) {
                 Log.e("AccessibilityAgent", "CRITICAL: Feedback payload failed to send. Task ID: $capturedTaskId")

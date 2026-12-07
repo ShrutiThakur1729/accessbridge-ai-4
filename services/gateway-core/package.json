@@ -4,6 +4,7 @@
   "description": "Central API Gateway and Real-Time WebSocket Hub for AccessBridge AI",
   "main": "dist/server.js",
   "scripts": {
+    "test": "npm run build && node --test test/*.test.cjs",
     "build": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts"

@@ -10,6 +10,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import java.util.Locale
+import com.accessbridgeai.data.SessionManager
 
 class VoiceAssistantManager(
     private val context: Context,
@@ -21,6 +22,7 @@ class VoiceAssistantManager(
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var isTtsInitialized = false
+    private fun preferredLocale(): Locale = Locale.forLanguageTag(SessionManager(context).selectedLanguage ?: "en")
 
     init {
         // Initialize TTS
@@ -38,7 +40,7 @@ class VoiceAssistantManager(
     // --- 1. TEXT-TO-SPEECH (TTS) LOGIC ---
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val result = textToSpeech?.setLanguage(Locale.getDefault())
+            val result = textToSpeech?.setLanguage(preferredLocale())
             if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                 Log.e("VoiceManager", "TTS Language not supported")
             } else {
@@ -49,10 +51,10 @@ class VoiceAssistantManager(
         }
     }
 
-    fun speak(text: String) {
+    fun speak(text: String, language: String? = null) {
         if (!isTtsInitialized) return
+        textToSpeech?.language = language?.takeIf { it.isNotBlank() }?.let { Locale.forLanguageTag(it) } ?: preferredLocale()
         onSpeechStateChanged("SPEAKING")
-        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "AccessBridgeTTS")
 
         // Listen for when speech finishes to reset state
         textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -64,13 +66,14 @@ class VoiceAssistantManager(
                 onSpeechStateChanged("IDLE")
             }
         })
+        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "AccessBridgeTTS")
     }
 
     // --- 2. SPEECH-TO-TEXT (STT) LOGIC ---
     fun startListening() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toString())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, preferredLocale().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
@@ -111,7 +114,6 @@ class VoiceAssistantManager(
             }
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                Log.d("VoiceManager", "onResults: ${matches?.getOrNull(0)}")
                 if (!matches.isNullOrEmpty()) {
                     val spokenText = matches[0]
                     onSpeechRecognized(spokenText)
@@ -120,7 +122,6 @@ class VoiceAssistantManager(
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                Log.d("VoiceManager", "onPartialResults: ${matches?.getOrNull(0)}")
                 if (!matches.isNullOrEmpty()) {
                     onPartialResults(matches[0])
                 }

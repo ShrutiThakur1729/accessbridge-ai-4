@@ -1,8 +1,10 @@
 # Next steps
 
-1. Push the validated Phase 0 checkpoint, then begin Phase 1.
-2. Implement Phase 1 against official BHASHINI configuration and compute contracts. Use a configured/discovered pipeline ID, never a model/service ID as the pipeline ID. Test response-derived service selection, timeouts, 429 and malformed responses.
-3. Connect voice routing and language metadata, then complete phases 2–8 in AUDIT.md order.
+1. Authenticate Git securely with Git Credential Manager or `gh auth login`, then run `git push -u origin feat/accessbridge-completion` from the repository. No force push. Confirm remote SHA before reporting delivery.
+2. Finish Phase 1: Android WAV capture/playback, provider-independent speech lifecycle/cancellation, transcription display, automatic explicit native fallback, and separate spoken/detected/response language metadata. See BHASHINI_INTEGRATION.md for tested adapter behavior and remaining gates.
+3. Verify an account-accessible pipeline using replacement credentials from a secure environment, then test real en/hi/mr audio and failure handling. Do not mark mocked provider tests as live verification.
+4. Continue phases 2â€“8 in AUDIT.md order. Authentication, ownership and safety need validation before any patient data or sensitive healthcare transaction.
+
+Validation commands: `npm test` in services/gateway-core; `python -m pytest -q` in services/intent-safety; `gradlew.bat testDebugUnitTest assembleDebug` in apps/mobile-android with JAVA_HOME and ANDROID_HOME configured. Windows sandbox blocks loopback/event-loop sockets; the integration checks require the approved execution context.
 
 External gates: source repository access; account-accessible BHASHINI pipeline; replacement credentials through secure environment; Supabase RLS tests with two users; Android device with accessibility permission; supported healthcare target apps. Existing login and unauthenticated gateway must not be exposed to patient data.
-
