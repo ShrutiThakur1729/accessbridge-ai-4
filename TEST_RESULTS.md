@@ -1,0 +1,12 @@
+# Validation evidence
+
+- Baseline Python suite: no tests collected; all three supplied test files empty.
+- Phase 0 regression suite: 7 passed (Python 3.12 / pytest), with inherited Pydantic deprecation warnings. Tests cover safety interception, strict plan schema and prompt-log privacy.
+- Gateway: initial build exposed missing dependency and untyped vision JSON; fixes applied, repeat build passed. Compiled gateway HTTP smoke test passed outside the network-restricted sandbox.
+- Android: initial sandbox attempt could not write Gradle cache; rerun passed: testDebugUnitTest and assembleDebug, 41 tasks; debug APK produced. Only inherited template unit test exists; no device test claimed.
+- Source secret-pattern scan: no matching GitHub, Supabase secret, Groq or JWT credentials found outside dependencies and git metadata. This is a targeted scan, not a comprehensive security certification.
+- Live providers, database/RLS, Docker services, real device, OCR accuracy and end-to-end healthcare flows: not validated.
+
+- Planner API smoke checks: /health HTTP 200 and sensitive purchase /api/v1/plan HTTP 200 HARD_STOP passed outside the sandbox (Windows event-loop sockets were blocked inside).
+- npm audit after compatible updates and unused ts-node-dev removal: zero vulnerabilities across 127 packages.
+
