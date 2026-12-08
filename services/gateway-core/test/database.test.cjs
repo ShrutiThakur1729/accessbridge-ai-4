@@ -19,6 +19,7 @@ test('migration enforces ownership, consent revocation, audit and private docume
       create function storage.foldername(text) returns text[] language sql as $$select string_to_array($1,'/')$$;
       insert into auth.users values('${patient}'),('${other}');`);
     await db.exec(await readFile('../../supabase/migrations/202612080001_healthcare.sql','utf8'));
+    await db.exec(await readFile('../../supabase/migrations/202612080002_medication_workflow.sql','utf8'));
     const asUser = async id => db.exec(`reset role; set role authenticated; select set_config('request.jwt.claim.sub','${id}',false)`);
     await asUser(patient);
     await db.exec(`insert into medication_reminders(owner_id,medicine_name,dose_text,scheduled_at,timezone)
@@ -43,5 +44,21 @@ test('migration enforces ownership, consent revocation, audit and private docume
     assert.equal((await db.query('select * from medication_reminders')).rows.length,0);
     await db.exec('reset role');
     assert.equal((await db.query("select public from storage.buckets where id='health-documents'")).rows[0].public,false);
+    await asUser(patient);
+    const reminderId='33333333-3333-4333-8333-333333333333';
+    const due=(await db.query("select now()+interval '1 hour' as due")).rows[0].due;
+    const create=()=>db.query('select * from create_reviewed_reminder($1,$2,$3,$4,$5,$6)',[reminderId,'Exact medicine','2.5 mg',due,'Asia/Kolkata','daily']);
+    await create();await create();
+    assert.equal((await db.query('select * from medication_reminders where id=$1',[reminderId])).rows.length,1);
+    assert.equal((await db.query("select * from consent_records where purpose=$1",['medication_reminder:'+reminderId])).rows.length,1);
+    const record=()=>db.query('select * from record_medication_dose($1,$2,$3)',[reminderId,due,'taken']);
+    const next=(await record()).rows[0].scheduled_at;await record();
+    assert.equal((await db.query('select * from medication_doses')).rows.length,1);
+    assert.ok(new Date(next)>new Date(due));
+    await assert.rejects(db.query('select * from record_medication_dose($1,$2,$3)',[reminderId,due,'skipped']));
+    await asUser(other);
+    assert.equal((await db.query('select * from medication_doses')).rows.length,0);
+    await assert.rejects(record());
+    await assert.rejects(db.query('insert into medication_doses(owner_id,reminder_id,due_at,status) values($1,$2,$3,$4)',[other,reminderId,due,'taken']));
   } finally { await db.close(); }
 });

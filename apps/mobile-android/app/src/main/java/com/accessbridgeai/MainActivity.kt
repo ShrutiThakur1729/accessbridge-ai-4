@@ -66,7 +66,7 @@ class MainActivity : ComponentActivity() {
                 val speechState by serviceInstance?.speechState?.collectAsState("IDLE") ?: remember { mutableStateOf("IDLE") }
                 val connectionStatus by serviceInstance?.connectionStatus?.collectAsState(false) ?: remember { mutableStateOf(false) }
                 
-                val startDestination = if (sessionManager.isLoggedIn) "dashboard" else "welcome"
+                val startDestination = if (sessionManager.isLoggedIn) {if(intent.getBooleanExtra("open_reminders",false)) "reminders" else "dashboard"} else "welcome"
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestPermission()
@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
                             onNavigateToSignup = { navController.navigate("language") }
                         )
                     }
+                    composable("reminders") { RemindersScreen(onBack={if(!navController.popBackStack())navController.navigate("dashboard")}) }
                     composable("dashboard") {
                         DashboardScreen(
                             userProfile = sessionManager.getUserProfile(),
@@ -122,6 +123,7 @@ class MainActivity : ComponentActivity() {
                             isConnected = connectionStatus,
                             partialTranscript = partialTranscript,
                             speechState = speechState,
+                            onReminders = { navController.navigate("reminders") },
                             onEnableAccessibility = {
                                 val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                                 startActivity(intent)
@@ -137,6 +139,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onLogout = {
+                                ReminderNotifications(this@MainActivity).clear()
                                 AccessibilityAgentService.instance?.signOut()
                                 sessionManager.logout()
                                 navController.navigate("welcome") {

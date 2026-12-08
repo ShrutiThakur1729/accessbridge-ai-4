@@ -10,6 +10,7 @@ import { ENV } from "./config/env.js";
 import { logger } from "./utils/logger.js";
 import { setupWebSocketServer } from "./websockets/wsHandler.js";
 import { healthcareRoutes } from './healthcareRoutes.js';
+import { reminderRoutes } from './reminderRoutes.js';
 
 const app = express();
 const server = http.createServer(app);
@@ -40,6 +41,7 @@ app.get("/health", (req, res) => {
   });
 });
 app.use('/api/healthcare', healthcareRoutes);
+app.use('/api/reminders', reminderRoutes);
 
 // Setup WebSocket Routing & Multiplexing
 setupWebSocketServer(wss);

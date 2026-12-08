@@ -37,6 +37,7 @@ fun DashboardScreen(
     onEnableAccessibility: () -> Unit,
     onIgnoreBatteryOptimization: () -> Unit = {},
     onMicClick: () -> Unit,
+    onReminders: () -> Unit = {},
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -111,6 +112,7 @@ fun DashboardScreen(
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            Button(onClick=onReminders,modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) { Text("Medication reminders") }
             if (!isAccessibilityEnabled) {
                 Surface(
                     color = Color(0xFFFFF3E0),
