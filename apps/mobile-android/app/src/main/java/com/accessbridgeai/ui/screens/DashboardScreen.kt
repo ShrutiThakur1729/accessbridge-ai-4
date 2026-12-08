@@ -2,6 +2,8 @@
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,7 +12,11 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import com.accessbridgeai.data.SessionManager
+import com.accessbridgeai.data.AuthSession
+import kotlinx.coroutines.CancellationException
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -33,6 +39,20 @@ fun DashboardScreen(
     onMicClick: () -> Unit,
     onLogout: () -> Unit
 ) {
+    val context = LocalContext.current
+    val session = remember(context) { SessionManager(context) }
+    var spokenLanguage by remember { mutableStateOf(session.spokenLanguage) }
+    var responseLanguage by remember { mutableStateOf(session.selectedLanguage ?: "en") }
+    var languageStatus by remember { mutableStateOf("") }
+    LaunchedEffect(spokenLanguage, responseLanguage) {
+        if (session.isLoggedIn) {
+            try {
+                AuthSession(context).syncProfile(session.getUserProfile(), spokenLanguage, responseLanguage)
+                languageStatus = ""
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { languageStatus = "Language settings saved on this device. Cloud sync unavailable." }
+        }
+    }
     Scaffold(
         topBar = {
             Row(
@@ -78,7 +98,7 @@ fun DashboardScreen(
                     }
                 }
                 IconButton(onClick = onLogout) {
-                    Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    Icon(Icons.Default.Settings, contentDescription = "Sign out")
                 }
             }
         }
@@ -87,6 +107,7 @@ fun DashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -121,7 +142,7 @@ fun DashboardScreen(
                             onClick = onEnableAccessibility,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF6C00)),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Text("Enable", fontSize = 12.sp)
                         }
@@ -160,7 +181,7 @@ fun DashboardScreen(
                             onClick = onIgnoreBatteryOptimization,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F51B5)),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Text("Fix", fontSize = 12.sp)
                         }
@@ -168,7 +189,16 @@ fun DashboardScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.weight(1f))
+            LanguageChoice("I speak", spokenLanguage, speechState == "IDLE") {
+                session.spokenLanguage = it
+                spokenLanguage = it
+            }
+            LanguageChoice("Reply language", responseLanguage, speechState == "IDLE") {
+                session.selectedLanguage = it
+                responseLanguage = it
+            }
+            if (languageStatus.isNotEmpty()) Text(languageStatus, style = MaterialTheme.typography.bodySmall)
+            Spacer(modifier = Modifier.height(24.dp))
 
             Box(
                 contentAlignment = Alignment.Center,
@@ -201,9 +231,20 @@ fun DashboardScreen(
             }
 
             Spacer(modifier = Modifier.height(32.dp))
+            if (speechState == "REVIEW_TRANSCRIPT") {
+                Text("Check medicine names, dose and time before continuing.")
+                Button(onClick = { com.accessbridgeai.AccessibilityAgentService.instance?.confirmTranscript() },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Confirm request") }
+            }
+            if (speechState != "IDLE") {
+                OutlinedButton(onClick = { com.accessbridgeai.AccessibilityAgentService.instance?.cancelSpeech() },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Cancel speech") }
+            }
             
             Text(
                 text = when {
+                    speechState == "RECORDING" -> "Recording — tap the microphone to finish (20 seconds maximum)"
+                    speechState == "REVIEW_TRANSCRIPT" -> partialTranscript
                     speechState == "SPEAKING" -> "Assistant is speaking..."
                     speechState == "THINKING" -> "Processing..."
                     partialTranscript.isNotEmpty() -> partialTranscript
@@ -229,7 +270,25 @@ fun DashboardScreen(
                 modifier = Modifier.padding(top = 8.dp)
             )
 
-            Spacer(modifier = Modifier.weight(1.5f))
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun LanguageChoice(title: String, selected: String, enabled: Boolean, onSelect: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val languages = mapOf("en" to "English", "hi" to "हिन्दी", "mr" to "मराठी")
+    Box(modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = { expanded = true }, enabled = enabled,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+            Text("$title: ${languages[selected] ?: selected}")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            languages.forEach { (code, label) ->
+                DropdownMenuItem(text = { Text(label) }, modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = { expanded = false; onSelect(code) })
+            }
         }
     }
 }

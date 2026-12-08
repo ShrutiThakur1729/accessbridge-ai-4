@@ -36,6 +36,8 @@ export interface ActionHistoryEntry {
 }
 
 export interface IntentRequestPayload {
+  spoken_language?: string;
+  detected_language?: string;
   task_id?: string;
   session_id?: string;
   session_language?: string;
@@ -61,6 +63,7 @@ export interface IntentRequestPayload {
 }
 
 export interface IntentPlanResponse {
+  healthcare_task?: Record<string, any>;
   current_step_index?: number;
   speech_response?: string;
   is_completed?: boolean | null;
@@ -74,7 +77,7 @@ export interface IntentPlanResponse {
 export class IntentClient {
   static async evaluateIntent(payload: IntentRequestPayload, requestId: string): Promise<IntentPlanResponse> {
     const url = `${ENV.INTENT_SAFETY_URL}/plan`;
-    const taskId = payload.task_id || requestId;
+    const taskId = `${payload.user_id}:${payload.task_id || requestId}`;
     const controller = taskLockManager.acquireLock(taskId);
 
     logger.info({ requestId, url }, "Forwarding intent payload to Service 02");
@@ -85,9 +88,10 @@ export class IntentClient {
         headers: {
           "Content-Type": "application/json",
           "X-Request-ID": requestId,
+          "X-Internal-Key": process.env.INTERNAL_API_KEY || '',
         },
         body: JSON.stringify(payload),
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
       });
 
       if (!response.ok) {
@@ -100,7 +104,7 @@ export class IntentClient {
       if (controller.signal.aborted) {
         logger.info({ requestId, taskId }, "Cancelled stale request to Service 02");
       } else {
-        logger.error({ requestId, url, error: (error as any)?.message || String(error), cause: (error as any)?.cause }, "Failed to communicate with Service 02");
+        logger.error({ requestId, taskId }, "Failed to communicate with Service 02");
       }
       throw error;
     } finally {
@@ -126,13 +130,15 @@ export class VisionClient {
     try {
       const response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Request-ID": requestId },
+        headers: { "Content-Type": "application/json", "X-Request-ID": requestId, "X-Internal-Key": process.env.INTERNAL_API_KEY || '' },
         body: JSON.stringify({
           task_id: payload.task_id,
           query_text: payload.query_text,
           screenshot_base64: payload.screenshot_base64,
           image_base64: payload.screenshot_base64,
         }),
+        signal: AbortSignal.timeout(20000),
+        redirect: 'error',
       });
       if (!response.ok) {
         logger.warn({ requestId, status: response.status }, "Service 03 analyze failed");
@@ -145,7 +151,7 @@ export class VisionClient {
       );
       return data;
     } catch (error) {
-      logger.warn({ requestId, error: (error as any)?.message || String(error) }, "Service 03 unreachable");
+      logger.warn({ requestId }, "Service 03 unreachable");
       return null;
     }
   }

@@ -5,8 +5,13 @@ import { ENV } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 import { ActionHistoryEntry, IntentClient, PlannerActionType, PlannerDirective, VisionClient } from "../services/intentClient.js";
 import { SttClient, SttError } from "../services/sttClient.js";
+import { handleSpeech } from "../services/speechProtocol.js";
+import { authenticate, AuthenticationError, userRequest } from '../services/supabase.js';
 
 export interface ResponsePayload {
+  screen_token: string;
+  directive_id: string;
+  expected_package: string;
   task_id: string;
   session_id: string;
   language_code: string;
@@ -30,6 +35,8 @@ interface CustomWebSocket extends WebSocket {
 }
 
 interface TaskContext {
+  pendingDirectiveId?: string;
+  steps: { step_number: number; action: string; status: string }[];
   transcript: string;
   userId: string;
   sessionId: string;
@@ -201,9 +208,7 @@ function compressScreenState(screenState: any[]): any[] {
 }
 
 export function setupWebSocketServer(wss: WebSocketServer) {
-  // Task context is deliberately keyed by Android's task_id, not a transient
-  // WebSocket connection ID, so execution can continue after reconnecting.
-  const taskContexts = new Map<string, TaskContext>();
+  // Reconnecting requires a fresh task; execution receipts are socket-bound.
   // ------------------------------------------------------------------
   // 1. WebSocket Heartbeat Ping-Pong Mechanism (Prevents Timeouts)
   // ------------------------------------------------------------------
@@ -224,10 +229,12 @@ export function setupWebSocketServer(wss: WebSocketServer) {
   });
 
   wss.on("connection", (ws: CustomWebSocket, req: IncomingMessage) => {
+    const taskContexts = new Map<string, TaskContext>(); // No cross-user or cross-socket state reuse.
     const clientId = crypto.randomUUID();
     const clientIp = req.socket.remoteAddress;
 
     ws.isAlive = true;
+    ws.send(JSON.stringify({ type: 'SPEECH_CAPABILITIES', cloud_speech: Boolean(process.env.BHASHINI_PIPELINE_ID && process.env.BHASHINI_USER_ID && process.env.BHASHINI_UDYAT_KEY) }));
 
     ws.on("pong", () => {
       ws.isAlive = true;
@@ -240,6 +247,7 @@ export function setupWebSocketServer(wss: WebSocketServer) {
     // One recorder is active per accessibility session, so one pending stream per
     // socket is intentional and prevents chunks from crossing task boundaries.
     let pendingHybridAudio: PendingHybridAudio | undefined;
+    let speechBusy = false;
 
     const sendHybridFallback = (taskId: string | undefined, error: HybridPayloadError) => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -256,16 +264,18 @@ export function setupWebSocketServer(wss: WebSocketServer) {
           execution_state: "ERROR",
           approach: "",
           error: error.code,
-          is_completed: true,
+          is_completed: false,
         }));
       }
     };
 
-    ws.on("message", async (message: Buffer, isBinary: boolean) => {
+    const handleMessage = async (message: Buffer, isBinary: boolean) => {
       const requestId = `req_${crypto.randomUUID().slice(0, 8)}`;
       let hybridTaskId: string | undefined;
 
       try {
+        const identity = await authenticate(req.headers.authorization);
+        if (ws.readyState !== WebSocket.OPEN) return;
         if (isBinary) {
           if (!pendingHybridAudio) {
             throw new HybridPayloadError("AUDIO_CORRUPT", "Received audio data before hybrid audio metadata.");
@@ -283,6 +293,19 @@ export function setupWebSocketServer(wss: WebSocketServer) {
         }
 
         let parsedMessage: Record<string, any> = JSON.parse(message.toString());
+        parsedMessage.user_id = identity.id;
+        if (['SPEECH_TRANSCRIBE', 'SPEECH_SYNTHESIZE'].includes(parsedMessage.type)) {
+          if (speechBusy) {
+            ws.send(JSON.stringify({ type: 'SPEECH_ERROR', request_id: parsedMessage.request_id, error: 'BUSY' }));
+            return;
+          }
+          speechBusy = true;
+          try {
+            const response = await handleSpeech(parsedMessage);
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(response));
+          } finally { speechBusy = false; }
+          return;
+        }
         let audioBuffer: Buffer | undefined;
         let hybridPayload = false;
 
@@ -352,7 +375,8 @@ export function setupWebSocketServer(wss: WebSocketServer) {
         }
 
         // Extract multi-turn protocol fields sent from Android
-        const taskId = parsedMessage.task_id || `task_${crypto.randomUUID().slice(0, 8)}`;
+        const taskId = String(parsedMessage.task_id || `task_${crypto.randomUUID().slice(0, 8)}`);
+        if (taskId.length > 128) throw new Error('INVALID_TASK_ID');
         const sessionId = String(parsedMessage.session_id || parsedMessage.sessionId || taskId);
         const messageType =
           parsedMessage.message_type === "USER_INTENT_FEEDBACK" || parsedMessage.type === "USER_INTENT_FEEDBACK"
@@ -360,8 +384,19 @@ export function setupWebSocketServer(wss: WebSocketServer) {
             : "USER_INTENT";
         const providedTranscript = String(parsedMessage.transcript || parsedMessage.original_intent || "").trim();
         const storedContext = taskContexts.get(taskId);
+        if (!storedContext && taskContexts.size >= 100) throw new Error('TASK_LIMIT_REACHED');
+        if (messageType === 'USER_INTENT_FEEDBACK' && (!storedContext?.pendingDirectiveId ||
+            parsedMessage.executed_directive_id !== storedContext.pendingDirectiveId)) {
+          throw new Error('UNMATCHED_EXECUTION_FEEDBACK');
+        }
+        if (storedContext && messageType === 'USER_INTENT') throw new Error('TASK_ALREADY_ACTIVE');
+        if (storedContext) {
+          storedContext.pendingDirectiveId = undefined;
+          const pending = storedContext.steps.at(-1);
+          if (pending) pending.status = String(parsedMessage.action_status || parsedMessage.actionStatus || '').toUpperCase() === 'SUCCESS' ? 'verified' : 'failed';
+        }
         const transcript = providedTranscript || storedContext?.transcript || "";
-        const userId = parsedMessage.user_id || storedContext?.userId || "default_user";
+        const userId = identity.id;
         const sessionLanguage = normalizeLanguage(
           parsedMessage.session_language || parsedMessage.sessionLanguage || parsedMessage.language_code,
           storedContext?.sessionLanguage || "en-US"
@@ -372,6 +407,7 @@ export function setupWebSocketServer(wss: WebSocketServer) {
           sessionId,
           sessionLanguage,
           actionHistory: [],
+          steps: [],
         };
         if (providedTranscript) {
           taskContext.transcript = providedTranscript;
@@ -381,7 +417,9 @@ export function setupWebSocketServer(wss: WebSocketServer) {
         taskContext.sessionLanguage = sessionLanguage;
         const nestedScreen = nestedScreenObject(parsedMessage);
         const screenState = extractScreenNodes(parsedMessage);
-        const actionStatus = parsedMessage.action_status || parsedMessage.actionStatus || "INITIAL";
+        const actionStatus = String(parsedMessage.action_status || parsedMessage.actionStatus || "INITIAL");
+        if (!['INITIAL', 'SUCCESS', 'FAILED'].includes(actionStatus.toUpperCase()) ||
+            (messageType === 'USER_INTENT' && actionStatus.toUpperCase() !== 'INITIAL')) throw new Error('INVALID_ACTION_STATUS');
         const currentPackageName = String(
           parsedMessage.current_package_name ||
             parsedMessage.current_app_package ||
@@ -412,6 +450,7 @@ export function setupWebSocketServer(wss: WebSocketServer) {
             package_name: parsedMessage.package_name || parsedMessage.target_package || undefined,
             status: actionStatus.toUpperCase(),
           });
+          taskContext.actionHistory = taskContext.actionHistory.slice(-100);
         }
         taskContexts.set(taskId, taskContext);
 
@@ -445,12 +484,16 @@ export function setupWebSocketServer(wss: WebSocketServer) {
         );
 
         // Call Service 02 (Python FastAPI Planner) via IntentClient
+        const taskHash = crypto.createHash('sha256').update(`${identity.id}:${taskId}`).digest('hex').slice(0, 32);
+        const plannerTaskId = `${taskHash.slice(0,8)}-${taskHash.slice(8,12)}-${taskHash.slice(12,16)}-${taskHash.slice(16,20)}-${taskHash.slice(20)}`;
         const aiPlan = await IntentClient.evaluateIntent(
           {
             user_id: userId,
-            task_id: taskId,
+            task_id: plannerTaskId,
             session_id: sessionId,
             session_language: sessionLanguage,
+            spoken_language: parsedMessage.spoken_language || sessionLanguage,
+            detected_language: undefined, // No language detector has been verified for this account.
             message_type: messageType,
             action_status: actionStatus,
             status: parsedMessage.status || "",
@@ -474,15 +517,37 @@ export function setupWebSocketServer(wss: WebSocketServer) {
           requestId
         );
 
+        if (ws.readyState !== WebSocket.OPEN) return;
         // Map the current Python planner step to the Android action protocol format
         const currentStepIndex = aiPlan.current_step_index || 0;
         const currentStep =
           aiPlan.steps && aiPlan.steps.length > currentStepIndex ? aiPlan.steps[currentStepIndex] : null;
+        const verifiedCompletion = aiPlan.is_completed === true && !aiPlan.error &&
+          messageType === 'USER_INTENT_FEEDBACK' && actionStatus.toUpperCase() === 'SUCCESS' &&
+          taskContext.steps.length > 0 && taskContext.steps.every(step => step.status === 'verified') &&
+          (!currentStep || actionTypeFor(currentStep) === 'FINISH');
+        if (currentStep && !['FINISH', 'HARD_STOP'].includes(actionTypeFor(currentStep))) {
+          const previous = taskContext.steps.at(-1);
+          if (previous?.status === 'failed') { previous.action = actionTypeFor(currentStep); previous.status = 'executing'; }
+          else taskContext.steps.push({step_number: taskContext.steps.length + 1, action: actionTypeFor(currentStep), status: 'executing'});
+        }
+        if (aiPlan.healthcare_task) {
+          const { steps, entities, missing_fields, requires_confirmation, ...task } = aiPlan.healthcare_task;
+          if (task.id !== plannerTaskId || task.owner_id !== identity.id) throw new Error('PLANNER_TASK_IDENTITY_MISMATCH');
+          task.status = aiPlan.error ? task.status : taskContext.steps.length ? 'executing' : 'draft';
+          await userRequest(identity, '/rest/v1/healthcare_tasks?on_conflict=id', 'POST', { ...task, owner_id: identity.id });
+          if (taskContext.steps.length) {
+            await userRequest(identity, '/rest/v1/task_steps?on_conflict=task_id,step_number', 'POST', taskContext.steps.map(step => ({
+              task_id: task.id, owner_id: identity.id, ...step
+            })));
+          }
+          // Mark the task complete only after every verified step is durably saved.
+          if (verifiedCompletion) await userRequest(identity,
+            `/rest/v1/healthcare_tasks?id=eq.${task.id}&owner_id=eq.${identity.id}`, 'PATCH', {status:'completed'});
+        }
 
         const prematureCompletion =
-          aiPlan.is_completed === true &&
-          actionStatus.toUpperCase() === "FAILED" &&
-          originalElementsCount === 0;
+          aiPlan.is_completed === true && !verifiedCompletion;
 
         if (prematureCompletion) {
           logger.warn(
@@ -494,15 +559,18 @@ export function setupWebSocketServer(wss: WebSocketServer) {
         const actionType = actionTypeFor(currentStep);
         const isHardStop = actionType === "HARD_STOP" || aiPlan.error === "HARD_STOP";
         const responsePayload: ResponsePayload = {
+          screen_token: String(parsedMessage.screen_token || ''),
+          directive_id: crypto.randomUUID(),
+          expected_package: currentPackageName,
           task_id: taskId,
           session_id: sessionId,
           language_code: normalizeLanguage(aiPlan.session_language, sessionLanguage),
           execution_state: isHardStop ? "ERROR" : aiPlan.execution_state || "EXECUTING",
           approach: isHardStop ? "SAFETY_INTERCEPT" : aiPlan.approach || "SERVER_REPLANNING",
           speech_response: prematureCompletion
-            ? "Target application could not be launched."
+            ? "I could not verify that the task completed."
             : aiPlan.speech_response ||
-              (currentStep ? `Executing step: ${currentStep.action}` : "Task completed."),
+              (currentStep ? `Executing step: ${currentStep.action}` : verifiedCompletion ? "Task completed." : "The task has stopped. Please review the screen."),
           action_type: actionType,
           target_text: currentStep ? currentStep.target_text || currentStep.target_node || "" : "",
           package_name:
@@ -515,19 +583,21 @@ export function setupWebSocketServer(wss: WebSocketServer) {
             currentStep?.execution_mode ||
             (currentStep && currentStep.action === "OPEN_APP" ? "SYSTEM_INTENT" : "ACCESSIBILITY"),
           error: isHardStop ? "HARD_STOP" : aiPlan.error || "",
-          is_completed: isHardStop || (!prematureCompletion && actionType === "FINISH" && aiPlan.is_completed === true),
+          is_completed: verifiedCompletion,
           tap_x: currentStep?.tap_x,
           tap_y: currentStep?.tap_y,
         };
 
         if (ws.readyState === WebSocket.OPEN) {
+          if (!['FINISH', 'HARD_STOP'].includes(responsePayload.action_type)) taskContext.pendingDirectiveId = responsePayload.directive_id;
           ws.send(JSON.stringify(responsePayload));
           logger.info({ requestId, taskId, actionType }, "Sent AI planner directive to Android");
-          if (responsePayload.is_completed) {
+          if (['FINISH', 'HARD_STOP'].includes(actionType)) {
             taskContexts.delete(taskId);
           }
         }
       } catch (err: any) {
+        if (err instanceof AuthenticationError) { ws.close(4401, 'Sign in required'); return; }
         if (err instanceof HybridPayloadError) {
           logger.warn({ requestId, taskId: hybridTaskId, error: err.code }, "Rejected hybrid voice/DOM payload");
           sendHybridFallback(hybridTaskId, err);
@@ -538,7 +608,7 @@ export function setupWebSocketServer(wss: WebSocketServer) {
           return;
         }
         logger.error(
-          { requestId, err: err.message },
+          { requestId },
           "Error processing WebSocket message or contacting AI planner"
         );
         if (ws.readyState === WebSocket.OPEN) {
@@ -553,14 +623,23 @@ export function setupWebSocketServer(wss: WebSocketServer) {
               language_code: "en-US",
               execution_state: "ERROR",
               approach: "",
-              is_completed: true,
+              is_completed: false,
             })
           );
         }
       }
+    };
+    // Serialize auth and execution receipts so asynchronous provider responses cannot
+    // reorder audio chunks or accept a receipt twice. Bound the queued work.
+    let queue = Promise.resolve();
+    let queued = 0;
+    ws.on('message', (message: Buffer, isBinary: boolean) => {
+      if (++queued > 8) { queued--; ws.close(1008, 'Too many pending messages'); return; }
+      queue = queue.then(() => handleMessage(message, isBinary)).finally(() => { queued--; });
     });
 
     ws.on("close", () => {
+      taskContexts.clear(); pendingHybridAudio = undefined;
       logger.info({ clientId }, "Client disconnected from WebSocket");
     });
   });

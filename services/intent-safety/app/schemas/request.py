@@ -9,6 +9,8 @@ class InputType(str, Enum):
 
 
 class PlannerRequest(BaseModel):
+    spoken_language: Optional[str] = None
+    detected_language: Optional[str] = None
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     task_id: Optional[str] = Field(

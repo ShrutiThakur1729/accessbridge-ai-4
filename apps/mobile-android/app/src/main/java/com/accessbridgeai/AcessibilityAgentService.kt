@@ -21,12 +21,31 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
 class AccessibilityAgentService : AccessibilityService() {
 
     private var voiceAssistantManager: VoiceAssistantManager? = null
+    private var cloudSpeech: CloudSpeechController? = null
+    private var pendingTranscript: String? = null
+    private var clarificationContext: String? = null
+    private var screenRevision = 0L
+    private var capturedRevision = -1L
+    private var snapshotToken = ""
+    private var snapshotTime = 0L
+    private var snapshotContent = ""
+    private val seenDirectives = linkedSetOf<String>()
+    private var executedDirectiveId = ""
+    private val cancelledTasks = linkedSetOf<String>()
+    private fun cancelCurrentTask() {
+        currentTaskId?.let { cancelledTasks.add(it) }
+        if (cancelledTasks.size > 100) cancelledTasks.remove(cancelledTasks.first())
+        currentTaskId = null
+        snapshotToken = ""
+    }
     private var webSocketManager: WebSocketManager? = null
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript
@@ -40,6 +59,8 @@ class AccessibilityAgentService : AccessibilityService() {
     private var currentTaskId: String? = null
     private var currentOriginalIntent: String? = null
     private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+    private val directiveMutex = Mutex()
+    private var authReconnectJob: Job? = null
     private var windowChangeDeferred: CompletableDeferred<Unit>? = null
     private val executionAttempts = mutableMapOf<String, Int>()
 
@@ -101,11 +122,17 @@ class AccessibilityAgentService : AccessibilityService() {
 
     private fun initializeComponents() {
         webSocketManager = WebSocketManager(
-            serverUrl = "ws://192.168.29.217:3000",
-            onMessageReceived = { json -> handleBackendDirective(json) },
+            serverUrl = BuildConfig.GATEWAY_URL,
+            accessToken = { com.accessbridgeai.data.AuthSession(this).token() },
+            onMessageReceived = { json -> serviceScope.launch {
+                if (json.optString("type") == "SPEECH_CAPABILITIES") {
+                    cloudSpeech?.available = json.optBoolean("cloud_speech")
+                } else if (cloudSpeech?.receive(json) != true) directiveMutex.withLock { handleBackendDirective(json) }
+            } },
             onConnectionStatusChanged = { connected ->
                 Log.d("AccessibilityAgent", "WebSocket connected: $connected")
                 _connectionStatus.value = connected
+                if (!connected) serviceScope.launch { cloudSpeech?.available = false; cloudSpeech?.cancel() }
             }
         )
         webSocketManager?.connect()
@@ -114,7 +141,8 @@ class AccessibilityAgentService : AccessibilityService() {
             context = this,
             onSpeechRecognized = { transcript ->
                 _partialTranscript.value = transcript
-                sendTranscriptToBackend(transcript)
+                pendingTranscript = transcript
+                _speechState.value = "REVIEW_TRANSCRIPT"
             },
             onSpeechStateChanged = { state ->
                 Log.d("AccessibilityAgent", "Speech State: $state")
@@ -127,10 +155,21 @@ class AccessibilityAgentService : AccessibilityService() {
                 _partialTranscript.value = partial
             }
         )
+        cloudSpeech = CloudSpeechController(this,
+            send = { webSocketManager?.sendPayload(it) ?: false },
+            language = { com.accessbridgeai.data.SessionManager(this).spokenLanguage },
+            responseLanguage = { com.accessbridgeai.data.SessionManager(this).selectedLanguage ?: "en" },
+            state = { _speechState.value = it },
+            transcript = { pendingTranscript = it; _partialTranscript.value = it; _speechState.value = "REVIEW_TRANSCRIPT" },
+            nativeRecognition = { voiceAssistantManager?.startListening() },
+            nativeSpeech = { text, language -> voiceAssistantManager?.speak(text, language) })
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (event.eventType in listOf(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                AccessibilityEvent.TYPE_WINDOWS_CHANGED, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                AccessibilityEvent.TYPE_VIEW_SCROLLED, AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)) screenRevision++
         
         // Principal Engineer Note: Screen scraping only happens after state is fully settled.
         // We trigger the completion specifically on TYPE_WINDOW_STATE_CHANGED for reliability.
@@ -152,8 +191,30 @@ class AccessibilityAgentService : AccessibilityService() {
     }
 
     fun startAssistant() {
-        voiceAssistantManager?.startListening()
+        cancelCurrentTask()
+        voiceAssistantManager?.stopSpeaking()
+        pendingTranscript = null
+        cloudSpeech?.toggleRecording()
     }
+
+    fun confirmTranscript() {
+        val text = pendingTranscript ?: return
+        pendingTranscript = null
+        _speechState.value = "THINKING"
+        sendTranscriptToBackend(clarificationContext?.let { "$it\n$text" } ?: text)
+        clarificationContext = null
+    }
+
+    fun cancelSpeech() { cancelCurrentTask(); pendingTranscript = null; clarificationContext = null; cloudSpeech?.cancel(); voiceAssistantManager?.cancel() }
+    fun reconnectAuthenticated() {
+        authReconnectJob?.cancel()
+        webSocketManager?.disconnect()
+        authReconnectJob = serviceScope.launch {
+            val auth = com.accessbridgeai.data.AuthSession(this@AccessibilityAgentService)
+            if (auth.token() != null || auth.refresh()) webSocketManager?.connect()
+        }
+    }
+    fun signOut() { authReconnectJob?.cancel(); cancelSpeech(); webSocketManager?.disconnect(); currentTaskId = null }
 
     fun sendPayload(payload: JSONObject) {
         val success = webSocketManager?.sendPayload(payload) ?: false
@@ -194,7 +255,10 @@ class AccessibilityAgentService : AccessibilityService() {
                 put("type", "USER_INTENT")
                 put("task_id", taskId)
                 put("transcript", transcript)
-                put("spoken_language", com.accessbridgeai.data.SessionManager(this@AccessibilityAgentService).selectedLanguage ?: "en")
+                put("spoken_language", com.accessbridgeai.data.SessionManager(this@AccessibilityAgentService).spokenLanguage)
+                put("original_transcript", transcript)
+                put("normalized_transcript", transcript)
+                put("detected_language", JSONObject.NULL)
                 put("session_language", com.accessbridgeai.data.SessionManager(this@AccessibilityAgentService).selectedLanguage ?: "en")
                 put("timestamp", System.currentTimeMillis())
             }
@@ -204,7 +268,7 @@ class AccessibilityAgentService : AccessibilityService() {
         }
     }
 
-    private fun handleBackendDirective(json: JSONObject) {
+    private suspend fun handleBackendDirective(json: JSONObject) {
         try {
             val speechResponse = json.optString("speech_response")
             val actionType = json.optString("action_type")
@@ -216,6 +280,9 @@ class AccessibilityAgentService : AccessibilityService() {
             val error = json.optString("error")
             val isCompleted = json.optBoolean("is_completed", false)
             val taskId = json.optString("task_id")
+            if (taskId in cancelledTasks) return
+            if (taskId.isNotBlank() && currentTaskId != null && taskId != currentTaskId) return
+            if (error == "CLARIFICATION_REQUIRED") clarificationContext = currentOriginalIntent
             val tapX = if (json.has("tap_x") && !json.isNull("tap_x")) json.optDouble("tap_x") else Double.NaN
             val tapY = if (json.has("tap_y") && !json.isNull("tap_y")) json.optDouble("tap_y") else Double.NaN
 
@@ -227,7 +294,7 @@ class AccessibilityAgentService : AccessibilityService() {
 
             // 3. Text-to-Speech (TTS) Execution
             if (speechResponse.isNotBlank()) {
-                voiceAssistantManager?.speak(speechResponse, json.optString("language_code"))
+                cloudSpeech?.speak(speechResponse, json.optString("language_code", "en"))
             }
 
             if (actionType == "FINISH" || actionType == "HARD_STOP" || error == "HARD_STOP" || isCompleted) {
@@ -236,6 +303,17 @@ class AccessibilityAgentService : AccessibilityService() {
             }
 
             var actionResult: ActionResult? = null
+            val directiveId = json.optString("directive_id")
+            if (directiveId.isBlank() || !seenDirectives.add(directiveId)) return
+            executedDirectiveId = directiveId
+            if (seenDirectives.size > 100) seenDirectives.remove(seenDirectives.first())
+            val activePackage = rootInActiveWindow?.let { root -> root.packageName?.toString().also { root.recycle() } } ?: ""
+            if (!ScreenGuard.permits(snapshotToken, json.optString("screen_token"), screenRevision, capturedRevision,
+                android.os.SystemClock.elapsedRealtime() - snapshotTime, json.optString("expected_package"), activePackage)) {
+                sendFeedbackAfterAction(ActionResult(false, "STALE_SCREEN", "Screen changed; a fresh plan is required."), actionType, targetText, immediate = true)
+                return
+            }
+            snapshotToken = "" // A snapshot authorizes at most one action.
 
             when (actionType) {
                 "OPEN_APP" -> {
@@ -274,12 +352,6 @@ class AccessibilityAgentService : AccessibilityService() {
             }
 
             if (actionType != "NONE" && actionResult != null) {
-                if (actionResult.status == "HOME_FALLBACK_STARTED") {
-                    // Standardized async transition handling: return early and let the
-                    // coroutine-based fallback handle the eventual feedback payload.
-                    return
-                }
-
                 val targetNode = when (actionType) {
                     "OPEN_APP" -> actionResult.packageLaunched ?: packageName
                     "CLICK" -> targetText
@@ -297,12 +369,14 @@ class AccessibilityAgentService : AccessibilityService() {
                     debounce = !actionResult.success
                 )
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
             Log.e("AccessibilityAgent", "Error parsing backend directive", e)
         }
     }
 
     override fun onInterrupt() {
+        cancelSpeech()
         Log.d("AccessibilityAgent", "Accessibility Service Interrupted")
     }
 
@@ -310,156 +384,64 @@ class AccessibilityAgentService : AccessibilityService() {
         super.onDestroy()
         serviceScope.cancel()
         voiceAssistantManager?.release()
+        cloudSpeech?.release()
         webSocketManager?.disconnect()
         instance = null
     }
 
     // --- Screen Automation Actions ---
 
-    // 1. Find and click a UI element containing specific text (Robust recursive search)
+    // Resolve one exact, visible label in the active application before taking any action.
     fun clickElementByText(text: String): ActionResult {
-        val windows = windows
-        val target = text.lowercase()
-        var bestError: ActionResult? = null
-
-        Log.d("AccessibilityAgent", "Attempting robust multi-window click search for: '$text'")
-
-        // Iterate through all windows to find the target text
-        for (window in windows) {
-            val rootNode = window.root ?: continue
-            
-            // 1. Fast path: Use built-in search
-            val nodes = rootNode.findAccessibilityNodeInfosByText(text)
-            for (node in nodes) {
-                if (!node.isVisibleToUser) {
-                    if (bestError == null || getStatusPriority(bestError.status) < getStatusPriority("OFF_SCREEN")) {
-                        bestError = ActionResult(false, "OFF_SCREEN", "Node '$text' found but is off-screen.")
-                    }
-                    continue
-                }
-                val result = attemptClickRich(node)
-                if (result.success) {
-                    val context = getNodeContext(node)
-                    nodes.forEach { it.recycle() }
-                    rootNode.recycle()
-                    return result.copy(nodeContext = context)
-                }
-                if (bestError == null || getStatusPriority(result.status) > getStatusPriority(bestError.status)) {
-                    bestError = result
-                }
+        val target = normalizeLabel(text)
+        if (target.isBlank()) return ActionResult(false, "INVALID_ARGUMENT", "A target label is required.")
+        val root = rootInActiveWindow ?: return ActionResult(false, "NODE_MISSING", "No active application window.")
+        val matches = mutableListOf<AccessibilityNodeInfo>()
+        var visited = 0
+        var truncated = false
+        fun collect(node: AccessibilityNodeInfo, depth: Int) {
+            if (++visited > 2000 || depth > 60) { truncated = true; return }
+            if (node.isPassword) return
+            val labels = listOf(node.text, node.contentDescription, node.viewIdResourceName)
+            if (node.isVisibleToUser && node.isEnabled && labels.any { normalizeLabel(it?.toString().orEmpty()) == target }) {
+                matches.add(AccessibilityNodeInfo.obtain(node))
             }
-            nodes.forEach { it.recycle() }
-            
-            // 2. Fallback: Deep recursive search within this window
-            val recursiveResult = recursiveClickSearchRich(rootNode, target)
-            rootNode.recycle()
-            
-            if (recursiveResult.success) {
-                Log.d("AccessibilityAgent", "Recursive click search succeeded in window: ${window.title} for: '$text'")
-                return recursiveResult
-            }
-            
-            if (bestError == null || getStatusPriority(recursiveResult.status) > getStatusPriority(bestError.status)) {
-                bestError = recursiveResult
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                try { collect(child, depth + 1) } finally { child.recycle() }
             }
         }
-        
-        return bestError ?: ActionResult(false, "NODE_MISSING", "Element with text '$text' not found in any window.")
-    }
-
-    private fun getStatusPriority(status: String): Int {
-        return when (status) {
-            "ACTION_FAILED" -> 3
-            "NOT_CLICKABLE" -> 2
-            "OFF_SCREEN" -> 1
-            "NODE_MISSING" -> 0
-            else -> -1
-        }
-    }
-
-    private fun recursiveClickSearchRich(node: AccessibilityNodeInfo, target: String): ActionResult {
-        var bestError: ActionResult? = null
-        var successResult: ActionResult? = null
-        
-        fun search(curr: AccessibilityNodeInfo): Boolean {
-            val nodeText = curr.text?.toString()?.lowercase() ?: ""
-            val nodeContentDesc = curr.contentDescription?.toString()?.lowercase() ?: ""
-            val nodeHint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                curr.hintText?.toString()?.lowercase() ?: ""
-            } else ""
-            val nodeTooltip = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                curr.tooltipText?.toString()?.lowercase() ?: ""
-            } else ""
-            val viewId = curr.viewIdResourceName?.lowercase() ?: ""
-            
-            val isMatch = nodeText.contains(target) || 
-                          nodeContentDesc.contains(target) || 
-                          nodeHint.contains(target) ||
-                          nodeTooltip.contains(target) ||
-                          viewId.contains(target)
-
-            if (isMatch) {
-                if (!curr.isVisibleToUser) {
-                    if (bestError == null || getStatusPriority(bestError!!.status) < getStatusPriority("OFF_SCREEN")) {
-                        bestError = ActionResult(false, "OFF_SCREEN", "Found node '$target' but it is off-screen.", nodeContext = getNodeContext(curr))
-                    }
-                } else {
-                    val clickResult = attemptClickRich(curr)
-                    if (clickResult.success) {
-                        successResult = clickResult
-                        return true
-                    }
-                    if (bestError == null || getStatusPriority(clickResult.status) > getStatusPriority(bestError!!.status)) {
-                        bestError = clickResult
-                    }
-                }
-            }
-            
-            for (i in 0 until curr.childCount) {
-                val child = curr.getChild(i) ?: continue
-                if (search(child)) {
-                    child.recycle()
-                    return true
-                }
-                child.recycle()
-            }
-            return false
-        }
-        
-        if (search(node)) return successResult ?: ActionResult(true, "SUCCESS")
-        return bestError ?: ActionResult(false, "NODE_MISSING", "Element with text '$target' not found.")
-    }
-
-    private fun attemptClickRich(node: AccessibilityNodeInfo): ActionResult {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        
-        var current: AccessibilityNodeInfo? = node
-        while (current != null) {
-            if (current.isClickable) {
-                val result = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                if (result) return ActionResult(true, "SUCCESS") 
-            }
-            // Move to parent if current node is not clickable
-            current = current.parent
-        }
-        
-        // Coordinate-based fallback click for is_clickable == false
-        val clickX = rect.exactCenterX()
-        val clickY = rect.exactCenterY()
-        
-        Log.d("AccessibilityAgent", "Attempting coordinate-based fallback click at ($clickX, $clickY)")
-        val gestureSuccess = dispatchClickAt(clickX, clickY)
-        
-        return if (gestureSuccess) {
+        try {
+            collect(root, 0)
+            if (truncated) return ActionResult(false, "AMBIGUOUS_TARGET", "Screen is too large to resolve safely.")
+            if (matches.size != 1) return ActionResult(false,
+                if (matches.isEmpty()) "NODE_MISSING" else "AMBIGUOUS_TARGET",
+                "An exact, unique visible target is required.")
+            val node = matches.single()
             val context = getNodeContext(node)
-            ActionResult(true, "SUCCESS", nodeContext = context)
-        } else {
-            val nodeDesc = "Text: ${node.text ?: ""}, Desc: ${node.contentDescription ?: ""}, ID: ${node.viewIdResourceName ?: ""}, Bounds: ${rect.toShortString()}"
-            val context = getNodeContext(node)
-            ActionResult(false, "NOT_CLICKABLE", "Node $nodeDesc and parents not clickable, and gesture fallback failed.", nodeContext = context)
+            var candidate: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(node)
+            while (candidate != null) {
+                val current = candidate
+                try {
+                    if (current.windowId != root.windowId || current.packageName != root.packageName ||
+                        !current.isEnabled || !current.isVisibleToUser) break
+                    if (current.isClickable) {
+                        val success = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        return ActionResult(success, if (success) "SUCCESS" else "ACTION_FAILED", nodeContext = context)
+                    }
+                    if (current == root) break
+                    candidate = current.parent
+                } finally { current.recycle() }
+            }
+            return ActionResult(false, "NOT_CLICKABLE", "Matched element has no enabled click action.", nodeContext = context)
+        } finally {
+            matches.forEach { it.recycle() }
+            root.recycle()
         }
     }
+
+    private fun normalizeLabel(value: String): String = java.text.Normalizer.normalize(value,
+        java.text.Normalizer.Form.NFKC).trim().lowercase(java.util.Locale.ROOT)
 
     private fun getNodeContext(node: AccessibilityNodeInfo): JSONObject {
         val rect = Rect()
@@ -478,44 +460,29 @@ class AccessibilityAgentService : AccessibilityService() {
         }
     }
 
-    private fun dispatchClickAt(x: Float, y: Float): Boolean {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) return false
-        
-        val path = Path()
-        path.moveTo(x, y)
-        val stroke = GestureDescription.StrokeDescription(path, 0, 100)
-        val builder = GestureDescription.Builder()
-        builder.addStroke(stroke)
-        
-        // Treat successful gesture dispatch as a click execution per requirements
-        var success = false
-        val latch = java.util.concurrent.CountDownLatch(1)
-        dispatchGesture(builder.build(), object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                success = true
-                latch.countDown()
+    private suspend fun dispatchAwait(gesture: GestureDescription): Boolean =
+        withTimeoutOrNull(2500) {
+            suspendCancellableCoroutine { continuation ->
+                val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) continuation.resume(true)
+                    }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                }, android.os.Handler(mainLooper))
+                if (!accepted && continuation.isActive) continuation.resume(false)
             }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                success = false
-                latch.countDown()
-            }
-        }, null)
-        
-        try {
-            latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            Log.e("AccessibilityAgent", "Gesture latch interrupted", e)
-        }
-        
-        return success
-    }
+        } ?: false
 
-    private fun clickAtNormalized(normalizedX: Double, normalizedY: Double): ActionResult {
+    private suspend fun clickAtNormalized(normalizedX: Double, normalizedY: Double): ActionResult {
+        if (!normalizedX.isFinite() || !normalizedY.isFinite() || normalizedX !in 0.0..1.0 || normalizedY !in 0.0..1.0)
+            return ActionResult(false, "INVALID_ARGUMENT", "Tap coordinates are outside the screen.")
         val metrics = resources.displayMetrics
-        val x = (normalizedX.coerceIn(0.0, 1.0) * metrics.widthPixels).toFloat()
-        val y = (normalizedY.coerceIn(0.0, 1.0) * metrics.heightPixels).toFloat()
-        Log.d("AccessibilityAgent", "Dispatching Service 03 coordinate tap at ($x, $y)")
-        val success = dispatchClickAt(x, y)
+        val path = Path().apply { moveTo((normalizedX * (metrics.widthPixels - 1)).toFloat(),
+            (normalizedY * (metrics.heightPixels - 1)).toFloat()) }
+        val success = dispatchAwait(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 100)).build())
         return ActionResult(success, if (success) "SUCCESS" else "GESTURE_FAILED")
     }
 
@@ -563,251 +530,76 @@ class AccessibilityAgentService : AccessibilityService() {
             }
         }
 
-        // 4. Final Fallback: Home screen search (Triggered only if direct intent-based launches fail)
-        if (!appName.isNullOrBlank()) {
-            Log.d("AccessibilityAgent", "Intent-based launch failed. Attempting Home search for '$appName'.")
-            
-            val taskToFinalize = currentTaskId
-            val originalIntentToFinalize = currentOriginalIntent
-
-            serviceScope.launch {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-                delay(1000) // Debounce for Home transition
-                
-                val clickResult = clickElementByText(appName)
-                
-                sendFeedbackAfterAction(
-                    result = clickResult,
-                    actionType = "OPEN_APP",
-                    targetNode = appName,
-                    targetPackage = clickResult.packageLaunched ?: targetPackage,
-                    immediate = false,
-                    debounce = !clickResult.success,
-                    capturedTaskId = taskToFinalize,
-                    capturedOriginalIntent = originalIntentToFinalize
-                )
-            }
-            return ActionResult(true, "HOME_FALLBACK_STARTED")
-        }
-
         return ActionResult(false, "FAILED", "App with label '$appName' not found or not launchable.")
     }
 
-    fun swipeUpToOpenDrawer(): Boolean {
-        val displayMetrics = resources.displayMetrics
-        val startX = displayMetrics.widthPixels / 2f
-        val startY = displayMetrics.heightPixels * 0.85f
-        val endY = displayMetrics.heightPixels * 0.15f
-        
-        val path = Path()
-        path.moveTo(startX, startY)
-        path.lineTo(startX, endY)
-        
-        val stroke = GestureDescription.StrokeDescription(path, 0, 300)
-        val builder = GestureDescription.Builder()
-        builder.addStroke(stroke)
-        
-        var success = false
-        val latch = java.util.concurrent.CountDownLatch(1)
-        dispatchGesture(builder.build(), object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                success = true
-                latch.countDown()
-            }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                latch.countDown()
-            }
-        }, null)
-        
-        try {
-            latch.await(1000, java.util.concurrent.TimeUnit.MILLISECONDS)
-            // Gesture completion acknowledged. Animation settlement (500ms+) 
-            // is handled by the feedback loop coroutine to avoid blocking the main thread.
-        } catch (e: Exception) {
-            Log.e("AccessibilityAgent", "Swipe Up Interrupted", e)
+    suspend fun swipeUpToOpenDrawer(): Boolean {
+        val metrics = resources.displayMetrics
+        val path = Path().apply {
+            moveTo(metrics.widthPixels / 2f, metrics.heightPixels * 0.85f)
+            lineTo(metrics.widthPixels / 2f, metrics.heightPixels * 0.15f)
         }
-        return success
+        return dispatchAwait(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 300)).build())
     }
 
-    fun scrollLauncherPage(direction: String): Boolean {
-        val displayMetrics = resources.displayMetrics
-        val centerY = displayMetrics.heightPixels / 2f
-        val startX = if (direction == "RIGHT") displayMetrics.widthPixels * 0.2f else displayMetrics.widthPixels * 0.8f
-        val endX = if (direction == "RIGHT") displayMetrics.widthPixels * 0.8f else displayMetrics.widthPixels * 0.2f
-        
-        val path = Path()
-        path.moveTo(startX, centerY)
-        path.lineTo(endX, centerY)
-        
-        val stroke = GestureDescription.StrokeDescription(path, 0, 300)
-        val builder = GestureDescription.Builder()
-        builder.addStroke(stroke)
-        
-        var success = false
-        val latch = java.util.concurrent.CountDownLatch(1)
-        dispatchGesture(builder.build(), object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                success = true
-                latch.countDown()
-            }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                latch.countDown()
-            }
-        }, null)
-        latch.await(1000, java.util.concurrent.TimeUnit.MILLISECONDS)
-        return success
+    suspend fun scrollLauncherPage(direction: String): Boolean {
+        if (direction !in listOf("LEFT", "RIGHT")) return false
+        val metrics = resources.displayMetrics
+        val path = Path().apply {
+            moveTo(metrics.widthPixels * if (direction == "RIGHT") 0.2f else 0.8f, metrics.heightPixels / 2f)
+            lineTo(metrics.widthPixels * if (direction == "RIGHT") 0.8f else 0.2f, metrics.heightPixels / 2f)
+        }
+        return dispatchAwait(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 300)).build())
     }
 
-    // 3. Type text into the currently focused or first available editable field
+    // Typing only edits the focused field; submission requires a separate verified directive.
     fun typeTextIntoFocusedNode(textToType: String): ActionResult {
-        val windows = windows
-        var targetNode: AccessibilityNodeInfo? = null
-
-        // Strategy 1: Search all windows for focused input
-        for (window in windows) {
-            val root = window.root ?: continue
-            targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (targetNode != null && targetNode.isEditable) {
-                root.recycle()
-                break
-            }
-            root.recycle()
-        }
-        
-        // Strategy 2: Fallback to the first editable node in any window
-        if (targetNode == null) {
-            for (window in windows) {
-                val root = window.root ?: continue
-                targetNode = findFirstEditableNode(root)
-                if (targetNode != null) {
-                    root.recycle()
-                    break
-                }
-                root.recycle()
-            }
-        }
-
-        return if (targetNode != null && targetNode.isEditable) {
+        val root = rootInActiveWindow ?: return ActionResult(false, "NODE_MISSING", "No active window.")
+        val target = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } finally { root.recycle() }
+            ?: return ActionResult(false, "NODE_MISSING", "Select an input field first.")
+        try {
+            if (!target.isEditable || !target.isEnabled || !target.isVisibleToUser || target.isPassword)
+                return ActionResult(false, "INVALID_TARGET", "The focused field cannot be edited safely.")
             val arguments = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
             }
-            val success = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-            if (success) {
-                Log.d("AccessibilityAgent", "Successfully injected text. Triggering search IME action...")
-                triggerSearchAction(targetNode)
-                val context = getNodeContext(targetNode)
-                targetNode.recycle()
-                ActionResult(true, "SUCCESS", nodeContext = context)
-            } else {
-                val context = getNodeContext(targetNode)
-                targetNode.recycle()
-                Log.e("AccessibilityAgent", "ACTION_SET_TEXT failed on target node.")
-                ActionResult(false, "ACTION_FAILED", "ACTION_SET_TEXT returned false.", nodeContext = context)
-            }
-        } else {
-            Log.e("AccessibilityAgent", "No focused or editable field found to type into.")
-            ActionResult(false, "NODE_MISSING", "No focused or editable field found.")
-        }
-    }
-
-    private fun triggerSearchAction(node: AccessibilityNodeInfo) {
-        // Strategy 1: Look for a search/go/enter button in all windows
-        val windows = windows
-        for (window in windows) {
-            val root = window.root ?: continue
-            if (searchForImeButton(root)) {
-                root.recycle()
-                return
-            }
-            root.recycle()
-        }
-        
-        // Strategy 2: If no button found, attempt to click the node again to trigger soft keyboard submission
-        // (Some apps submit on Enter key press which might be triggered by a click/focus cycle)
-        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-    }
-
-    private fun searchForImeButton(curr: AccessibilityNodeInfo): Boolean {
-        val text = curr.text?.toString()?.lowercase() ?: ""
-        val desc = curr.contentDescription?.toString()?.lowercase() ?: ""
-        val viewId = curr.viewIdResourceName?.lowercase() ?: ""
-        
-        // Common search button labels, content descriptions, or IDs
-        val isSearchMatch = (curr.isClickable && (
-            text == "search" || text == "go" || text == "enter" || text == "done" ||
-            desc.contains("search") || desc.contains("submit") || desc.contains("magnifying glass") ||
-            viewId.contains("search") || viewId.contains("submit") || viewId.contains("btn_search")
-        ))
-
-        if (isSearchMatch) {
-            val res = curr.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            if (res) Log.d("AccessibilityAgent", "Clicked IME action button: '$text'/'$desc'/'$viewId'")
-            return res
-        }
-
-        for (i in 0 until curr.childCount) {
-            val child = curr.getChild(i) ?: continue
-            if (searchForImeButton(child)) {
-                child.recycle()
-                return true
-            }
-            child.recycle()
-        }
-        return false
-    }
-
-    private fun findFirstEditableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isEditable && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val result = findFirstEditableNode(child)
-            if (result != null) return result
-            child.recycle()
-        }
-        return null
+            val success = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+            return ActionResult(success, if (success) "SUCCESS" else "ACTION_FAILED", nodeContext = getNodeContext(target))
+        } finally { target.recycle() }
     }
 
     fun performScroll(direction: String): ActionResult {
-        val windows = windows
-        var scrollableNode: AccessibilityNodeInfo? = null
-        
-        for (window in windows) {
-            val root = window.root ?: continue
-            scrollableNode = findScrollableNode(root)
-            if (scrollableNode != null) {
-                root.recycle()
-                break
+        val action = when (direction.uppercase(java.util.Locale.ROOT)) {
+            "BACKWARD", "UP" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            "FORWARD", "DOWN" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else -> return ActionResult(false, "INVALID_ARGUMENT", "Scroll direction is required.")
+        }
+        val root = rootInActiveWindow ?: return ActionResult(false, "NODE_MISSING", "No active window.")
+        val matches = mutableListOf<AccessibilityNodeInfo>()
+        var visited = 0
+        var truncated = false
+        fun collect(node: AccessibilityNodeInfo, depth: Int) {
+            if (++visited > 2000 || depth > 60) { truncated = true; return }
+            if (node.isScrollable && node.isVisibleToUser && node.isEnabled)
+                matches.add(AccessibilityNodeInfo.obtain(node))
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                try { collect(child, depth + 1) } finally { child.recycle() }
             }
+        }
+        try {
+            collect(root, 0)
+            if (truncated || matches.size != 1)
+                return ActionResult(false, "AMBIGUOUS_TARGET", "One visible scroll container is required.")
+            val target = matches.single()
+            val success = target.performAction(action)
+            return ActionResult(success, if (success) "SUCCESS" else "ACTION_FAILED", nodeContext = getNodeContext(target))
+        } finally {
+            matches.forEach { it.recycle() }
             root.recycle()
         }
-        
-        return if (scrollableNode != null) {
-            val action = if (direction.equals("BACKWARD", ignoreCase = true)) {
-                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            } else {
-                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-            }
-            val success = scrollableNode.performAction(action)
-            val context = getNodeContext(scrollableNode)
-            scrollableNode.recycle()
-            Log.d("AccessibilityAgent", "Scroll $direction success: $success")
-            if (success) ActionResult(true, "SUCCESS", nodeContext = context) 
-            else ActionResult(false, "ACTION_FAILED", "ACTION_SCROLL returned false.", nodeContext = context)
-        } else {
-            Log.w("AccessibilityAgent", "No scrollable container found")
-            ActionResult(false, "NODE_MISSING", "No scrollable container found to scroll $direction.")
-        }
-    }
-
-    private fun findScrollableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isScrollable && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val result = findScrollableNode(child)
-            if (result != null) return result
-            child.recycle()
-        }
-        return null
     }
 
     private fun sendFeedbackAfterAction(
@@ -820,7 +612,10 @@ class AccessibilityAgentService : AccessibilityService() {
         capturedTaskId: String? = currentTaskId,
         capturedOriginalIntent: String? = currentOriginalIntent
     ) {
+        val feedbackDirectiveId = executedDirectiveId
+        val beforeContent = snapshotContent
         serviceScope.launch {
+            if (capturedTaskId == null || capturedTaskId != currentTaskId || capturedTaskId in cancelledTasks) return@launch
             if (debounce) {
                 Log.d("AccessibilityAgent", "Debouncing feedback payload by 1200ms to allow UI settlement...")
                 delay(1200)
@@ -839,11 +634,19 @@ class AccessibilityAgentService : AccessibilityService() {
             }
             
             // Scrape enriched screen state after the specified settlement delay
+            if (capturedTaskId != currentTaskId || capturedTaskId in cancelledTasks) return@launch
             val screenState = captureScreenStateWithRetry()
+            if (capturedTaskId != currentTaskId || capturedTaskId in cancelledTasks) return@launch
             
             var finalSuccess = result.success
             var finalStatus = result.status
             var finalErrorMessage = result.errorMessage
+            val afterContent = screenState.optJSONArray("screenElements")?.toString().orEmpty() + screenState.optString("current_package_name")
+            if (finalSuccess && !immediate && afterContent == beforeContent) {
+                finalSuccess = false
+                finalStatus = "UNVERIFIED_ACTION"
+                finalErrorMessage = "No observable screen change after the action."
+            }
             val attemptKey = "$actionType:${targetNode ?: targetPackage ?: ""}"
             val executionAttempt = if (result.success) {
                 executionAttempts.remove(attemptKey)
@@ -874,6 +677,7 @@ class AccessibilityAgentService : AccessibilityService() {
 
             val payload = JSONObject().apply {
                 put("type", "USER_INTENT_FEEDBACK")
+                put("executed_directive_id", feedbackDirectiveId)
                 put("task_id", capturedTaskId ?: "")
                 put("original_intent", capturedOriginalIntent ?: "")
                 put("action_status", if (finalSuccess) "SUCCESS" else "FAILED")
@@ -927,6 +731,7 @@ class AccessibilityAgentService : AccessibilityService() {
 
             if (activeRoot != null) {
                 val pkg = activeRoot.packageName?.toString() ?: ""
+                activePackageInCapture = pkg
                 if (!pkg.contains("com.android.systemui", ignoreCase = true)) {
                     traverseAndExtract(activeRoot, currentBatch)
                     nodesCaptured = currentBatch.length()
@@ -950,6 +755,7 @@ class AccessibilityAgentService : AccessibilityService() {
 
             if (currentBatch.length() > 0) {
                 finalResult = JSONObject().apply {
+                    put("screen_revision", screenRevision)
                     put("screenElements", currentBatch)
                     put("current_package_name", activePackageInCapture ?: "")
                     put("active_input_focused", isInputFocusedInCapture)
@@ -968,8 +774,9 @@ class AccessibilityAgentService : AccessibilityService() {
         if (finalResult.length() == 0) {
             Log.w("AccessibilityAgent", "Failed to capture any UI elements after all retries.")
             finalResult = JSONObject().apply {
+                put("screen_revision", screenRevision)
                 put("screenElements", JSONArray())
-                put("current_package_name", "")
+                put("current_package_name", activePackageInCapture ?: "")
                 put("active_input_focused", false)
                 put("focused_hint", JSONObject.NULL)
             }
@@ -979,6 +786,11 @@ class AccessibilityAgentService : AccessibilityService() {
     }
 
     private suspend fun attachScreenContext(payload: JSONObject, screenState: JSONObject) {
+        capturedRevision = screenState.optLong("screen_revision", -1)
+        snapshotTime = android.os.SystemClock.elapsedRealtime()
+        snapshotToken = java.util.UUID.randomUUID().toString()
+        snapshotContent = screenState.optJSONArray("screenElements")?.toString().orEmpty() + screenState.optString("current_package_name")
+        payload.put("screen_token", snapshotToken)
         val elements = screenState.optJSONArray("screenElements") ?: JSONArray()
         payload.put("screen_state", elements)
         payload.put("screenElements", elements)
@@ -1045,6 +857,7 @@ class AccessibilityAgentService : AccessibilityService() {
         while (stack.isNotEmpty()) {
             val node = stack.removeAt(stack.size - 1)
             val nodePackage = node.packageName?.toString() ?: ""
+            if (node.isPassword) { node.recycle(); continue }
 
             // 1. SYSTEM UI FILTERING - Skip nodes from SystemUI or overlays
             if (nodePackage.contains("com.android.systemui", ignoreCase = true)) {

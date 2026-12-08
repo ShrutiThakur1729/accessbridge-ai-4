@@ -9,10 +9,11 @@ import crypto from "crypto";
 import { ENV } from "./config/env.js";
 import { logger } from "./utils/logger.js";
 import { setupWebSocketServer } from "./websockets/wsHandler.js";
+import { healthcareRoutes } from './healthcareRoutes.js';
 
 const app = express();
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
 // Performance & Security Middlewares
 app.use(compression() as any); // Gzip/Brotli compression for payload optimization
@@ -38,6 +39,7 @@ app.get("/health", (req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+app.use('/api/healthcare', healthcareRoutes);
 
 // Setup WebSocket Routing & Multiplexing
 setupWebSocketServer(wss);

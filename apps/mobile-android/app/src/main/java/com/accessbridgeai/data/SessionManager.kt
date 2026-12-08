@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.google.gson.Gson
 
 class SessionManager(context: Context) {
+    private val auth = AuthSession(context)
     private val prefs: SharedPreferences = context.getSharedPreferences("access_bridge_prefs", Context.MODE_PRIVATE)
     private val gson = Gson()
 
@@ -15,12 +16,16 @@ class SessionManager(context: Context) {
     }
 
     var isLoggedIn: Boolean
-        get() = prefs.getBoolean(KEY_IS_LOGGED_IN, false)
+        get() = auth.token() != null
         set(value) = prefs.edit().putBoolean(KEY_IS_LOGGED_IN, value).apply()
 
     var selectedLanguage: String?
         get() = prefs.getString(KEY_SELECTED_LANGUAGE, "en")
         set(value) = prefs.edit().putString(KEY_SELECTED_LANGUAGE, value).apply()
+
+    var spokenLanguage: String
+        get() = prefs.getString("spoken_language", selectedLanguage ?: "en") ?: "en"
+        set(value) { require(value in listOf("en", "hi", "mr")); prefs.edit().putString("spoken_language", value).apply() }
 
     fun saveUserProfile(profile: UserProfile) {
         val json = gson.toJson(profile)
@@ -37,6 +42,7 @@ class SessionManager(context: Context) {
     }
 
     fun logout() {
+        auth.clear()
         prefs.edit().clear().apply()
     }
 }

@@ -489,7 +489,7 @@ You MUST return a JSON object strictly matching the following schema:
             return finalize(plan)
 
         except Exception as e:
-            print(f"LLM Planner warning: {e}. Falling back to default plan.")
+            print("LLM planner unavailable or invalid response. Using conservative fallback.")
             plan = self._get_fallback_mock_plan(user_prompt, risk_level, requires_bio, app_launch)
             if app_opened or self._is_target_app_active(current_app_package, app_launch):
                 self._replace_repeated_open_with_in_app_action(plan, user_prompt, screen_state)
@@ -792,32 +792,25 @@ Analyze the screen state in relation to the user intent. Return the complete Act
             for node in screen_state
             if isinstance(node, dict) and node.get("tap_x") is not None and node.get("tap_y") is not None
         ]
-        if not vision_nodes or not plan.steps:
+        if not plan.steps:
             return
 
         index = plan.current_step_index if 0 <= plan.current_step_index < len(plan.steps) else 0
         step = plan.steps[index]
+        step.tap_x = None
+        step.tap_y = None
+        if step.execution_mode == "COORDINATE":
+            step.execution_mode = "ACCESSIBILITY"
         if step.action not in {ActionType.CLICK, ActionType.TYPE_TEXT}:
             return
 
-        target = (step.target_text or step.target_node or "").strip().lower()
-        matched: Optional[Dict[str, Any]] = None
-        for node in vision_nodes:
-            if node.get("matched"):
-                matched = node
-                break
-        if target:
-            for node in vision_nodes:
-                haystack = " ".join(
-                    str(node.get(field) or "")
-                    for field in ("text", "content_description", "view_id", "label", "ocr_text")
-                ).lower()
-                if target in haystack or haystack in target:
-                    matched = node
-                    break
-        if matched is None and len(vision_nodes) == 1:
-            matched = vision_nodes[0]
+        from app.services.vision_match import verified_visual_target
+        target = step.target_text or step.target_node or ""
+        matched = verified_visual_target(target, vision_nodes)
         if matched is None:
+            step.tap_x = None
+            step.tap_y = None
+            step.execution_mode = "ACCESSIBILITY"
             return
 
         step.tap_x = float(matched["tap_x"])

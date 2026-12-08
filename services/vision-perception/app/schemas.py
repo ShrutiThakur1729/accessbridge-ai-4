@@ -19,7 +19,7 @@ class VisionElement(BaseModel):
     label: str
     ocr_text: str = ""
     role: str = "interactive"
-    confidence: float = 0.0
+    confidence: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
     source: str = "opencv"
     tap_x: float = Field(..., ge=0, le=1, description="Normalized tap X")
     tap_y: float = Field(..., ge=0, le=1, description="Normalized tap Y")
@@ -29,13 +29,14 @@ class VisionElement(BaseModel):
 
 
 class VisionAnalyzeRequest(BaseModel):
-    task_id: Optional[str] = None
+    task_id: Optional[str] = Field(default=None, max_length=128)
     query_text: Optional[str] = Field(
         default=None,
+        max_length=2000,
         description="User intent used to rank detections that match the requested target",
     )
-    image_base64: Optional[str] = None
-    screenshot_base64: Optional[str] = None
+    image_base64: Optional[str] = Field(default=None, max_length=12 * 1024 * 1024)
+    screenshot_base64: Optional[str] = Field(default=None, max_length=12 * 1024 * 1024)
 
 
 class VisionAnalyzeResponse(BaseModel):

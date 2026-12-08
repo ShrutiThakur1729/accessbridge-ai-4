@@ -73,7 +73,7 @@ class VoiceAssistantManager(
     fun startListening() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, preferredLocale().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, SessionManager(context).spokenLanguage)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
@@ -116,8 +116,8 @@ class VoiceAssistantManager(
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 if (!matches.isNullOrEmpty()) {
                     val spokenText = matches[0]
-                    onSpeechRecognized(spokenText)
                     onSpeechStateChanged("IDLE")
+                    onSpeechRecognized(spokenText)
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {
@@ -131,6 +131,8 @@ class VoiceAssistantManager(
     }
 
     // --- Cleanup ---
+    fun stopSpeaking() { textToSpeech?.stop() }
+    fun cancel() { speechRecognizer?.cancel(); stopSpeaking(); onSpeechStateChanged("IDLE") }
     fun release() {
         speechRecognizer?.destroy()
         textToSpeech?.stop()

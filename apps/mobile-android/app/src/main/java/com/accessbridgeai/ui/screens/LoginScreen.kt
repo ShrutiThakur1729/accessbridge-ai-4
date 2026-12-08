@@ -14,6 +14,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import com.accessbridgeai.data.AuthSession
 
 @Composable
 fun LoginScreen(
@@ -22,7 +26,12 @@ fun LoginScreen(
 ) {
     var mobileNumber by remember { mutableStateOf("") }
     var otpSent by remember { mutableStateOf(false) }
+    var verified by remember { mutableStateOf(false) }
     var otp by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier
@@ -65,6 +74,7 @@ fun LoginScreen(
                 
                 OutlinedTextField(
                     value = mobileNumber,
+                    enabled = !otpSent && !busy,
                     onValueChange = { mobileNumber = it },
                     label = { Text("Mobile Number") },
                     modifier = Modifier.fillMaxWidth(),
@@ -76,6 +86,7 @@ fun LoginScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     OutlinedTextField(
                         value = otp,
+                        enabled = !verified && !busy,
                         onValueChange = { otp = it },
                         label = { Text("Enter OTP") },
                         modifier = Modifier.fillMaxWidth(),
@@ -86,11 +97,25 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.height(24.dp))
                 
                 Button(
+                    enabled = !busy && mobileNumber.matches(Regex("[0-9]{10}")) && (!otpSent || verified || otp.matches(Regex("[0-9]{6}"))),
                     onClick = {
-                        if (!otpSent) {
-                            otpSent = true
-                        } else {
-                            onLoginSuccess(mobileNumber)
+                        scope.launch {
+                            busy = true; error = ""
+                            try {
+                                val auth = AuthSession(context)
+                                if (!otpSent) { auth.requestOtp("+91$mobileNumber"); otpSent = true }
+                                else {
+                                    if (!verified) {
+                                        auth.verifyOtp("+91$mobileNumber",otp)
+                                        verified = true
+                                    }
+                                    val session=com.accessbridgeai.data.SessionManager(context)
+                                    auth.syncProfile(session.getUserProfile(),session.spokenLanguage,session.selectedLanguage ?: "en")
+                                    onLoginSuccess(mobileNumber)
+                                }
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { error = e.message ?: "Unable to sign in" }
+                            finally { busy = false }
                         }
                     },
                     modifier = Modifier
@@ -99,8 +124,13 @@ fun LoginScreen(
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2ECC71))
                 ) {
-                    Text(if (otpSent) "Verify & Login" else "Send OTP", fontSize = 16.sp)
+                    Text(when { busy -> "Please wait…"; verified -> "Finish sign in"; otpSent -> "Verify & Login"; else -> "Send OTP" }, fontSize = 16.sp)
                 }
+                if (otpSent && !verified) {
+                    TextButton(enabled = !busy, onClick = { otpSent = false; otp = ""; error = "" },
+                        modifier = Modifier.heightIn(min = 48.dp)) { Text("Change number or request a new code") }
+                }
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         }
 
@@ -111,6 +141,7 @@ fun LoginScreen(
         Spacer(modifier = Modifier.height(16.dp))
         
         OutlinedButton(
+            enabled = false,
             onClick = { /* Google Sign In */ },
             modifier = Modifier
                 .fillMaxWidth()

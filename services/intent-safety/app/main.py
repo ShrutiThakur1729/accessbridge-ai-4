@@ -4,12 +4,17 @@ from threading import Lock
 from typing import Dict, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Request
+from fastapi.responses import JSONResponse
+import os
+import secrets
 
 from app.config import settings
 from app.schemas.request import IntentRequest, PlannerRequest
 from app.schemas.action_plan import ActionPlanResponse, ActionType, PlanStep, RiskLevel, WaterfallTier
 from app.services.planner_service import planner_service
 from app.services.safety_service import SafetyService
+from app.services.healthcare_planner import healthcare_task
 from app.services.conversation_state import (
     PlannerExecutionState,
     conversation_state_manager,
@@ -441,14 +446,15 @@ async def health_check():
     }
 
 
-@app.post(
-    f"{settings.API_PREFIX}/plan",
-    response_model=ActionPlanResponse,
-    tags=["Intent Planning"],
-    summary="Generate Execution Plan from User Prompt",
-    description="Evaluates user intent safety risk level and creates structured UI navigation steps."
-)
-async def generate_plan(request: PlannerRequest) -> ActionPlanResponse:
+@app.middleware('http')
+async def internal_auth(request: Request, call_next):
+    key = os.environ.get('INTERNAL_API_KEY','')
+    if request.url.path != '/health' and (not key or not secrets.compare_digest(request.headers.get('X-Internal-Key',''),key)):
+        return JSONResponse({'error':'UNAUTHORIZED'},status_code=401)
+    return await call_next(request)
+
+
+async def _generate_navigation_plan(request: PlannerRequest) -> ActionPlanResponse:
     user_prompt = request.user_prompt or "Continue task"
     user_id = request.user_id or "default_user"
     current_pkg = request.current_package_name or ""
@@ -553,4 +559,35 @@ async def generate_plan(request: PlannerRequest) -> ActionPlanResponse:
     if request.task_id:
         task_sessions.create(request.task_id, plan, user_prompt, user_id)
 
+    return plan
+
+
+@app.post(f"{settings.API_PREFIX}/plan", response_model=ActionPlanResponse)
+async def generate_plan(request: PlannerRequest) -> ActionPlanResponse:
+    if request.task_id:
+        with task_sessions._lock:
+            existing = task_sessions._sessions.get(request.task_id)
+            if existing and existing.user_id != request.user_id:
+                raise HTTPException(status_code=403, detail='Task ownership mismatch')
+    if request.session_id:
+        request.session_id = str(__import__('uuid').uuid5(__import__('uuid').NAMESPACE_URL, request.user_id + ':' + request.session_id))
+    try:
+        task = healthcare_task(request)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Healthcare tasks require valid user, task and session IDs.")
+    if task and (task.missing_fields or task.requires_confirmation):
+        detail = ('Please specify: ' + ', '.join(task.missing_fields)) if task.missing_fields else 'Please review this healthcare request. Sensitive execution requires explicit confirmation.'
+        return ActionPlanResponse(plan_id=str(task.id), user_goal=task.original_transcript,
+            risk_level=RiskLevel(task.risk), total_steps=0, steps=[], is_completed=False,
+            error='CLARIFICATION_REQUIRED' if task.missing_fields else 'CONFIRMATION_REQUIRED',
+            execution_state='AWAITING_USER_CONFIRMATION', speech_response=detail,
+            session_language='en', healthcare_task=task)
+    plan = await _generate_navigation_plan(request)
+    if task:
+        task.steps = []
+        from app.schemas.healthcare import HealthcareStep
+        for i, step in enumerate(plan.steps, 1):
+            task.steps.append(HealthcareStep(id=i, action=step.action.value, depends_on=[i-1] if i>1 else []))
+        task.status = 'failed' if plan.error else 'draft'
+        plan.healthcare_task = task
     return plan

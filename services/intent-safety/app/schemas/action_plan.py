@@ -1,6 +1,7 @@
 from enum import Enum
 from typing import List, Optional, Any
 from pydantic import BaseModel, Field, ConfigDict
+from app.schemas.healthcare import HealthcareTask
 
 
 class RiskLevel(str, Enum):
@@ -47,8 +48,8 @@ class PlanStep(BaseModel):
     scroll_direction: Optional[str] = Field(None, description="Direction for SCROLL directives")
     reason: Optional[str] = Field(None, description="Planner rationale for a recovery action")
     execution_mode: Optional[str] = Field(None, description="SYSTEM_INTENT, ACCESSIBILITY, or COORDINATE")
-    tap_x: Optional[float] = Field(None, description="Normalized 0-1 X coordinate from Service 03")
-    tap_y: Optional[float] = Field(None, description="Normalized 0-1 Y coordinate from Service 03")
+    tap_x: Optional[float] = Field(None, ge=0, le=1, allow_inf_nan=False, description="Normalized 0-1 X coordinate from Service 03")
+    tap_y: Optional[float] = Field(None, ge=0, le=1, allow_inf_nan=False, description="Normalized 0-1 Y coordinate from Service 03")
 
     def model_post_init(self, __context: Any) -> None:
         if self.action_type is None:
@@ -67,6 +68,7 @@ class PlanStep(BaseModel):
 
 
 class ActionPlanResponse(BaseModel):
+    healthcare_task: Optional[HealthcareTask] = None
     model_config = ConfigDict(extra="forbid")
     plan_id: str = Field(..., description="Unique ID for tracking execution telemetry", example="plan_8871a")
     user_goal: str = Field(..., description="Original or transcribed intent summary", example="Transfer money to Alice")

@@ -5,6 +5,10 @@ const inferenceUrl = 'https://dhruva-api.bhashini.gov.in/services/inference/pipe
 const settings = { userId: 'fixture-user', udyatKey: 'fixture-key', pipelineId: 'fixture-pipeline',
   configUrl: 'https://meity-auth.ulcacontrib.org/ulca/apis/v0/model/getModelsPipeline', inferenceUrl };
 const json = value => new Response(JSON.stringify(value), { status: 200 });
+const wav = Buffer.alloc(46);
+wav.write('RIFF'); wav.writeUInt32LE(38,4); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16);
+wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22); wav.writeUInt32LE(16000,24); wav.writeUInt32LE(32000,28);
+wav.writeUInt16LE(2,32); wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(2,40);
 function configuration(language, task = 'asr', target) {
   return { pipelineResponseConfig: [{ taskType: task, config: [{ serviceId: 'discovered-service',
     language: { sourceLanguage: language, targetLanguage: target }, supportedVoices: ['female'] }] }],
@@ -19,7 +23,7 @@ for (const language of ['en', 'hi', 'mr']) {
       return calls.length === 1 ? json(configuration(language)) : json({ pipelineResponse: [
         { taskType: 'asr', output: [{ source: 'Medicine 2.5 mg at 08:30' }] }] });
     });
-    const result = await client.transcribe(Buffer.from('fixture'), language, 'audio/wav');
+    const result = await client.transcribe(wav, language, 'audio/wav',16000);
     assert.equal(result.originalTranscript, result.normalizedTranscript);
     assert.equal(calls[0].headers.userID, 'fixture-user');
     assert.equal(calls[0].body.pipelineRequestConfig.pipelineId, 'fixture-pipeline');
@@ -27,6 +31,7 @@ for (const language of ['en', 'hi', 'mr']) {
     assert.equal(calls[1].headers.ulcaApiKey, undefined);
     assert.equal(calls[1].body.pipelineTasks[0].config.serviceId, 'discovered-service');
     assert.equal(calls[1].body.pipelineTasks[0].config.audioFormat, 'wav');
+    assert.equal(calls[1].body.pipelineTasks[0].config.samplingRate, 16000);
     assert.equal(calls[1].redirect, 'error');
   });
 }
@@ -79,12 +84,38 @@ test('translation respects target language and reads target text', async () => {
 test('TTS selects a supported voice and returns audio', async () => {
   let calls = 0;
   const client = new BhashiniClient(settings, async () => ++calls === 1 ? json(configuration('mr', 'tts')) :
-    json({ pipelineResponse: [{ taskType: 'tts', audio: [{ audioContent: 'YWJj' }] }] }));
-  assert.equal(await client.synthesize('नमस्कार', 'mr'), 'YWJj');
+    json({ pipelineResponse: [{ taskType: 'tts', config: {audioFormat:'wav',encoding:'base64'}, audio: [{ audioContent: wav.toString('base64') }] }] }));
+  assert.equal(await client.synthesize('नमस्कार', 'mr'), wav.toString('base64'));
 });
 
 test('malformed compute response is not treated as success', async () => {
   let calls = 0;
   const client = new BhashiniClient(settings, async () => ++calls === 1 ? json(configuration('en')) : json({}));
   await assert.rejects(client.transcribe(Buffer.from('fixture'), 'en', 'audio/wav'), /INVALID_PROVIDER_RESPONSE/);
+});
+
+test('rejects oversized response before JSON parsing', async () => {
+  let cancelled=false;
+  const stream = new ReadableStream({pull(controller){controller.enqueue(new Uint8Array(8_100_001));},cancel(){cancelled=true;}});
+  const client = new BhashiniClient(settings, async () => new Response(stream));
+  await assert.rejects(client.transcribe(wav,'en','audio/wav'),/INVALID_PROVIDER_RESPONSE/);
+  assert.equal(cancelled,true);
+});
+
+test('malformed config shape is a typed failure', async () => {
+  const client = new BhashiniClient(settings, async () => json({pipelineResponseConfig:{}}));
+  await assert.rejects(client.transcribe(wav,'en','audio/wav'),/INVALID_PROVIDER_RESPONSE/);
+});
+
+test('TTS rejects non-audio and conflicting output encoding', async () => {
+  for (const response of [
+    {audio:[{audioContent:'YWJj'}]},
+    {audio:[{audioContent:wav.toString('base64')}],config:{audioFormat:'mp3'}},
+    {audio:[{audioContent:'A'.repeat(8_000_004)}]}
+  ]) {
+    let calls=0;
+    const client = new BhashiniClient(settings,async()=>++calls===1?json(configuration('en','tts')):
+      json({pipelineResponse:[{taskType:'tts',...response}]}));
+    await assert.rejects(client.synthesize('Hello','en'),/INVALID_PROVIDER_RESPONSE/);
+  }
 });

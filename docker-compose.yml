@@ -10,6 +10,13 @@ services:
       - "3000:3000"
     environment:
       - PORT=3000
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
+      - SUPABASE_URL=${SUPABASE_URL:?Set SUPABASE_URL}
+      - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY:?Set SUPABASE_PUBLISHABLE_KEY}
+      - BHASHINI_USER_ID=${BHASHINI_USER_ID:-}
+      - BHASHINI_UDYAT_KEY=${BHASHINI_UDYAT_KEY:-}
+      - BHASHINI_INFERENCE_KEY=${BHASHINI_INFERENCE_KEY:-}
+      - BHASHINI_PIPELINE_ID=${BHASHINI_PIPELINE_ID:-}
       - INTENT_SAFETY_URL=http://intent-safety:8000/api/v1
       - VISION_PERCEPTION_URL=http://vision-perception:8010/api/v1
     depends_on:
@@ -24,8 +31,11 @@ services:
       dockerfile: Dockerfile
     container_name: intent-safety-service
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - DEBUG=false
       - VISION_PERCEPTION_URL=http://vision-perception:8010/api/v1
     depends_on:
       - vision-perception
@@ -38,11 +48,14 @@ services:
       dockerfile: Dockerfile
     container_name: vision-perception-service
     ports:
-      - "8010:8010"
+      - "127.0.0.1:8010:8010"
     environment:
       - PORT=8010
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
       - ENABLE_YOLO=true
       - ENABLE_OCR=true
+      - OCR_LANGUAGES=en,hi,mr
+      - DEBUG=false
     networks:
       - accessbridge-net
 

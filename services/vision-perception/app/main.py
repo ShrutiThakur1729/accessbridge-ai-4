@@ -1,5 +1,10 @@
 import logging
 import time
+import os
+import secrets
+import asyncio
+from starlette.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -12,6 +17,7 @@ from app.services.vision_service import analyze_image, decode_base64_image, _dec
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 logger = logging.getLogger("vision-perception")
+inference_lock = asyncio.Semaphore(1)
 
 
 @asynccontextmanager
@@ -47,6 +53,9 @@ app.add_middleware(
 
 @app.middleware("http")
 async def log_inference_calls(request: Request, call_next):
+    key = os.environ.get('INTERNAL_API_KEY', '')
+    if request.url.path != '/health' and (not key or not secrets.compare_digest(request.headers.get('X-Internal-Key',''),key)):
+        return JSONResponse({'error':'UNAUTHORIZED'},status_code=401)
     started = time.perf_counter()
     response = await call_next(request)
     logger.info(
@@ -79,7 +88,8 @@ async def _analyze_from_bytes(
         image = _decode_image(image_bytes)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Unable to decode screenshot: {exc}") from exc
-    return analyze_image(image, task_id=task_id, query_text=query_text)
+    async with inference_lock:
+        return await run_in_threadpool(analyze_image, image, task_id=task_id, query_text=query_text)
 
 
 @app.post(
@@ -97,7 +107,8 @@ async def analyze_json(request: VisionAnalyzeRequest) -> VisionAnalyzeResponse:
         image = decode_base64_image(raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return analyze_image(image, task_id=request.task_id, query_text=request.query_text)
+    async with inference_lock:
+        return await run_in_threadpool(analyze_image, image, task_id=request.task_id, query_text=request.query_text)
 
 
 @app.post(
@@ -111,8 +122,9 @@ async def analyze_upload(
     task_id: Optional[str] = Form(default=None),
     query_text: Optional[str] = Form(default=None),
 ) -> VisionAnalyzeResponse:
-    logger.info("Received multipart vision request task_id=%s filename=%s", task_id, file.filename)
-    image_bytes = await file.read()
+    logger.info("Received multipart vision request task_id=%s", task_id)
+    image_bytes = await file.read(8 * 1024 * 1024 + 1)
+    await file.close()
     if not image_bytes:
         raise HTTPException(status_code=400, detail="Uploaded screenshot is empty")
     return await _analyze_from_bytes(image_bytes, task_id, query_text)

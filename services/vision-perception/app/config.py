@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     ENABLE_YOLO: bool = True
     ENABLE_OCR: bool = True
+    OCR_LANGUAGES: str = "en,hi,mr"
     YOLO_MODEL: str = "yolov8n.pt"
     MAX_DETECTIONS: int = 40
     MIN_BOX_AREA_RATIO: float = 0.0008

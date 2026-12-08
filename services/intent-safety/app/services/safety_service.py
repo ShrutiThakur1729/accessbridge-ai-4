@@ -19,6 +19,8 @@ class SafetyService:
     """
 
     RED_KEYWORDS = [
+        "change dose", "change dosage", "increase dose", "stop medication", "prescribe", "diagnose",
+        "खुराक बदल", "दवा बंद", "डोस बदल", "औषध बंद",
         "pay",
         "send money",
         "transfer",

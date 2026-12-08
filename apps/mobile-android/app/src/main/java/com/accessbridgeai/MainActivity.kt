@@ -28,7 +28,11 @@ import com.accessbridgeai.data.SessionManager
 import com.accessbridgeai.ui.OnboardingViewModel
 import com.accessbridgeai.ui.screens.*
 import com.accessbridgeai.ui.theme.AccessbridgeAIITheme
-import org.json.JSONObject
+import com.accessbridgeai.data.AuthSession
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.Alignment
 
 class MainActivity : ComponentActivity() {
 
@@ -44,6 +48,17 @@ class MainActivity : ComponentActivity() {
         
         setContent {
             AccessbridgeAIITheme {
+                var sessionReady by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    val auth = AuthSession(this@MainActivity)
+                    if (auth.token() == null) auth.refresh()
+                    if (auth.token() != null) AccessibilityAgentService.instance?.reconnectAuthenticated()
+                    sessionReady = true
+                }
+                if (!sessionReady) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    return@AccessbridgeAIITheme
+                }
                 val navController = rememberNavController()
                 
                 val serviceInstance by AccessibilityAgentService.serviceInstance.collectAsState()
@@ -81,7 +96,7 @@ class MainActivity : ComponentActivity() {
                             viewModel = onboardingViewModel,
                             onComplete = {
                                 finalizeOnboarding()
-                                navController.navigate("dashboard") {
+                                navController.navigate("login") {
                                     popUpTo("welcome") { inclusive = true }
                                 }
                             }
@@ -91,6 +106,7 @@ class MainActivity : ComponentActivity() {
                         LoginScreen(
                             onLoginSuccess = { phone ->
                                 sessionManager.isLoggedIn = true
+                                AccessibilityAgentService.instance?.reconnectAuthenticated()
                                 navController.navigate("dashboard") {
                                     popUpTo("welcome") { inclusive = true }
                                 }
@@ -121,6 +137,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onLogout = {
+                                AccessibilityAgentService.instance?.signOut()
                                 sessionManager.logout()
                                 navController.navigate("welcome") {
                                     popUpTo("dashboard") { inclusive = true }
@@ -161,28 +178,10 @@ class MainActivity : ComponentActivity() {
         val profile = onboardingViewModel.toUserProfile()
         sessionManager.saveUserProfile(profile)
         sessionManager.selectedLanguage = onboardingViewModel.selectedLanguage
-        sessionManager.isLoggedIn = true
-        sendRegistrationToBackend(profile, onboardingViewModel.selectedLanguage)
+        sessionManager.isLoggedIn = false
     }
 
-    private fun sendRegistrationToBackend(profile: com.accessbridgeai.data.UserProfile, language: String) {
-        val payload = JSONObject().apply {
-            put("type", "REGISTRATION")
-            put("name", profile.name)
-            put("email", profile.email)
-            put("phone", profile.phone)
-            put("address", profile.address)
-            put("language", language)
-            put("guardian", JSONObject().apply {
-                put("name", profile.guardianName)
-                put("email", profile.guardianEmail)
-                put("phone", profile.guardianPhone)
-                put("notifications", profile.notificationPrefs.joinToString(","))
-            })
-        }
-        Log.d("MainActivity", "Registration Payload: $payload")
-        AccessibilityAgentService.instance?.sendPayload(payload)
-    }
+
 }
 
 fun isAccessibilityServiceEnabled(context: Context, serviceClass: Class<*>): Boolean {

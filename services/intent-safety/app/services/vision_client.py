@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -35,12 +36,11 @@ class VisionClient:
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 logger.info("Calling Service 03 vision analyze url=%s task_id=%s", url, task_id)
-                response = await client.post(url, json=payload)
+                response = await client.post(url, json=payload, headers={'X-Internal-Key': os.environ.get('INTERNAL_API_KEY','')})
             if response.status_code >= 400:
                 logger.warning(
-                    "Service 03 returned %s: %s",
+                    "Service 03 returned %s",
                     response.status_code,
-                    response.text[:300],
                 )
                 return None
             data = response.json()
@@ -71,7 +71,7 @@ class VisionClient:
                     "content_description": element.get("label") or "",
                     "view_id": element.get("element_id") or f"vis_{index}",
                     "class_name": "vision.DetectedControl",
-                    "is_clickable": True,
+                    "is_clickable": bool(element.get("ocr_text")) and float(element.get("confidence") or 0) >= .8,
                     "source": "vision",
                     "tap_x": element.get("tap_x"),
                     "tap_y": element.get("tap_y"),

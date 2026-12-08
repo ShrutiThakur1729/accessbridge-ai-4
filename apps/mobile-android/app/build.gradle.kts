@@ -15,6 +15,11 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        fun setting(name: String, fallback: String = ""): String = "\"" +
+            (providers.gradleProperty(name).orNull ?: System.getenv(name) ?: fallback).replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        buildConfigField("String", "SUPABASE_URL", setting("SUPABASE_URL"))
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", setting("SUPABASE_PUBLISHABLE_KEY"))
+        buildConfigField("String", "GATEWAY_URL", setting("GATEWAY_URL", "ws://10.0.2.2:3000"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -33,6 +38,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 }

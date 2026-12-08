@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import base64
 import logging
-import re
+import math
 import threading
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -25,6 +26,14 @@ _ocr_failed = False
 
 
 def _decode_image(image_bytes: bytes) -> np.ndarray:
+    if not image_bytes or len(image_bytes) > 8 * 1024 * 1024:
+        raise ValueError('Screenshot exceeds size limit')
+    try:
+        with Image.open(BytesIO(image_bytes)) as header:
+            if header.width * header.height > 16_000_000:
+                raise ValueError('Screenshot dimensions exceed limit')
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError('Screenshot is not a supported image') from exc
     array = np.frombuffer(image_bytes, dtype=np.uint8)
     image = cv2.imdecode(array, cv2.IMREAD_COLOR)
     if image is None:
@@ -34,11 +43,13 @@ def _decode_image(image_bytes: bytes) -> np.ndarray:
 
 
 def decode_base64_image(raw: str) -> np.ndarray:
+    if len(raw) > 12 * 1024 * 1024:
+        raise ValueError('Screenshot exceeds size limit')
     payload = raw.strip()
     if payload.startswith("data:"):
         payload = payload.split(",", 1)[-1]
     try:
-        image_bytes = base64.b64decode(payload, validate=False)
+        image_bytes = base64.b64decode(payload, validate=True)
     except Exception as exc:
         raise ValueError("Screenshot payload is not valid base64") from exc
     if not image_bytes:
@@ -110,7 +121,8 @@ def _get_ocr():
             import easyocr
 
             logger.info("Loading EasyOCR reader")
-            _ocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+            languages = [language.strip() for language in settings.OCR_LANGUAGES.split(',') if language.strip()]
+            _ocr_reader = easyocr.Reader(languages, gpu=False, verbose=False)
         except Exception as exc:
             _ocr_failed = True
             logger.warning("OCR engine unavailable, returning geometry-only detections: %s", exc)
@@ -198,7 +210,7 @@ def _detect_ocr(image: np.ndarray) -> List[Dict[str, Any]]:
         if len(item) < 3:
             continue
         points, text, confidence = item[0], str(item[1]).strip(), float(item[2])
-        if not text or confidence < 0.25:
+        if not text or not math.isfinite(confidence) or not 0.25 <= confidence <= 1:
             continue
         xs = [p[0] for p in points]
         ys = [p[1] for p in points]
@@ -220,42 +232,43 @@ def _merge_detections(groups: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]
     for group in groups:
         for detection in group:
             box = detection["xyxy"]
-            overlap_index = next((i for i, existing in enumerate(merged) if _iou(existing["xyxy"], box) >= 0.45), None)
+            # Distinct text observations must remain distinct: overlapping labels
+            # are ambiguous, not evidence for one high-confidence target.
+            overlap_index = next((i for i, existing in enumerate(merged)
+                if _iou(existing["xyxy"], box) >= 0.45
+                and not (existing.get("ocr_text") and detection.get("ocr_text"))), None)
             if overlap_index is None:
-                merged.append(detection)
+                merged.append(dict(detection))
                 continue
             current = merged[overlap_index]
             ocr_text = detection.get("ocr_text") or current.get("ocr_text") or ""
             label = detection.get("ocr_text") or current.get("ocr_text") or current.get("label") or detection.get("label")
+            text_detection = current if current.get("ocr_text") else detection if detection.get("ocr_text") else None
+            confidence = text_detection["confidence"] if text_detection else max(current.get("confidence", 0), detection.get("confidence", 0))
+            selected_box = text_detection["xyxy"] if text_detection else current["xyxy"]
             current.update(
                 {
-                    "confidence": max(current.get("confidence", 0), detection.get("confidence", 0)),
+                    "confidence": confidence,
+                    "xyxy": selected_box,
                     "label": label,
                     "ocr_text": ocr_text,
                     "source": "+".join(sorted({current.get("source", ""), detection.get("source", "")} - {""})),
                     "role": "interactive" if "opencv" in (current.get("source", "") + detection.get("source", "")) else current.get("role", "interactive"),
                 }
             )
-            if detection.get("confidence", 0) > current.get("box_confidence", current.get("confidence", 0)):
-                current["xyxy"] = box
     return merged
 
 
 def _rank_query_match(detections: List[Dict[str, Any]], query_text: Optional[str]) -> Optional[str]:
     if not query_text:
         return None
-    tokens = [token for token in re.findall(r"[a-z0-9]+", query_text.lower()) if len(token) > 2]
-    if not tokens:
-        return None
-    best_id = None
-    best_score = 0
+    normalize = lambda text: unicodedata.normalize('NFKC', str(text or '')).strip().casefold()
+    wanted = normalize(query_text)
+    matches = []
     for index, detection in enumerate(detections):
-        haystack = f"{detection.get('label', '')} {detection.get('ocr_text', '')}".lower()
-        score = sum(1 for token in tokens if token in haystack)
-        if score > best_score:
-            best_score = score
-            best_id = f"vis_{index + 1}"
-    return best_id if best_score > 0 else None
+        if normalize(detection.get('ocr_text')) == wanted and detection.get('confidence', 0) >= .8:
+            matches.append(f"vis_{index + 1}")
+    return matches[0] if len(matches) == 1 else None
 
 
 def analyze_image(image: np.ndarray, task_id: Optional[str] = None, query_text: Optional[str] = None) -> VisionAnalyzeResponse:
@@ -306,7 +319,7 @@ def analyze_image(image: np.ndarray, task_id: Optional[str] = None, query_text: 
                 "content_description": label,
                 "view_id": element_id,
                 "class_name": "vision.DetectedControl",
-                "is_clickable": True,
+                "is_clickable": bool(ocr_text) and element.confidence >= .8,
                 "is_editable": False,
                 "source": "vision",
                 "tap_x": tap_x,
