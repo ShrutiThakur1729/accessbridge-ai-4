@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.schemas import VisionAnalyzeRequest, VisionAnalyzeResponse
-from app.services.vision_service import analyze_image, decode_base64_image, _decode_image
+from app.services.vision_service import analyze_image, decode_base64_image, _decode_image, preload_models, model_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 logger = logging.getLogger("vision-perception")
@@ -29,6 +29,8 @@ async def lifespan(_app: FastAPI):
         settings.ENABLE_OCR,
         settings.PORT,
     )
+    if settings.PRELOAD_MODELS:
+        await run_in_threadpool(preload_models)
     yield
     logger.info("Service 03 shutting down")
 
@@ -76,6 +78,7 @@ async def health_check():
         "environment": settings.APP_ENV,
         "yolo_enabled": settings.ENABLE_YOLO,
         "ocr_enabled": settings.ENABLE_OCR,
+        "models": model_status(),
     }
 
 

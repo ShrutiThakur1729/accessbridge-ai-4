@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     ENABLE_YOLO: bool = True
     ENABLE_OCR: bool = True
+    PRELOAD_MODELS: bool = False
     OCR_LANGUAGES: str = "en,hi,mr"
     YOLO_MODEL: str = "yolov8n.pt"
     MAX_DETECTIONS: int = 40
@@ -28,7 +29,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("DEBUG", "ENABLE_YOLO", "ENABLE_OCR", mode="before")
+    @field_validator("DEBUG", "ENABLE_YOLO", "ENABLE_OCR", "PRELOAD_MODELS", mode="before")
     @classmethod
     def parse_bool(cls, v: Any) -> bool:
         if isinstance(v, bool):

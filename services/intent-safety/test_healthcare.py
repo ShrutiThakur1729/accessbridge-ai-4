@@ -53,6 +53,12 @@ def test_ambiguous_dose_requires_clarification_and_meridiem_preserved():
     assert 'dose' in task.missing_fields and 'dose' not in task.parameters
     assert task.parameters['time']=='08:30 pm'
 
+@pytest.mark.parametrize('names',['"A" or "B"', 'A or B', 'A and B', '“A” किंवा “B”'])
+def test_multiple_medicines_require_clarification(names):
+    task=healthcare_task(request(f'remind me to take {names} 5 mg at 08:30'))
+    assert 'medicine' in task.missing_fields
+    assert 'medicine' not in task.parameters
+
 def test_invalid_calendar_date_is_not_extracted():
     task=healthcare_task(request('book "Doctor A" 2026-02-31 at 10:30'))
     assert 'date' in task.missing_fields

@@ -55,6 +55,7 @@ services:
       - ENABLE_YOLO=true
       - ENABLE_OCR=true
       - OCR_LANGUAGES=en,hi,mr
+      - PRELOAD_MODELS=true
       - DEBUG=false
     networks:
       - accessbridge-net

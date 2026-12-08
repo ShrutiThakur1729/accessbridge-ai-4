@@ -30,13 +30,13 @@ def healthcare_task(request) -> HealthcareTask | None:
         return None
     entities = {}
     # Quoted names are preserved byte-for-byte; uncertain names are clarified, never guessed.
-    quoted = re.search(r'["“]([^"”]+)["”]', original)
-    if quoted:
+    quoted = list(dict.fromkeys(re.findall(r'["“]([^"”]+)["”]', original)))
+    if len(quoted) == 1:
         key = 'provider' if intent in {'BOOK_APPOINTMENT','FIND_DOCTOR'} else 'document' if intent == 'UPLOAD_PRESCRIPTION' else 'medicine'
-        entities[key] = quoted.group(1)
-    elif intent in {'SET_MEDICATION_REMINDER','FIND_MEDICATION','REQUEST_REFILL','VIEW_MEDICATION_INFORMATION'}:
+        entities[key] = quoted[0]
+    elif not quoted and intent in {'SET_MEDICATION_REMINDER','FIND_MEDICATION','REQUEST_REFILL','VIEW_MEDICATION_INFORMATION'}:
         named = re.search(r'(?:medicine|medication|tablet|take|दवा|औषध)\s+([^\d\n,;]+?)(?=\s+\d|\s+at\b|\s+every\b|\s+daily\b|[.!?]|$)', original, re.I)
-        if named and named.group(1).strip().lower() not in {'my','some','a','the','please','reminder','information'}:
+        if named and not re.search(r'\b(?:or|and)\b|या|किंवा|आणि', named.group(1), re.I) and named.group(1).strip().lower() not in {'my','some','a','the','please','reminder','information'}:
             entities['medicine'] = named.group(1).strip()
     for key, pattern in [('dose',r'(?<![\d.])\d+(?:\.\d+)?\s*(?:mg|mcg|ml|g)\b'),
                          ('time',r'(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]m)?\b'),

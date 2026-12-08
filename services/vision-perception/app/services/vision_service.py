@@ -25,6 +25,20 @@ _yolo_failed = False
 _ocr_failed = False
 
 
+def model_status() -> Dict[str, str]:
+    def state(enabled, model, failed):
+        return 'disabled' if not enabled else 'unavailable' if failed else 'ready' if model is not None else 'not_loaded'
+    return {'ocr': state(settings.ENABLE_OCR, _ocr_reader, _ocr_failed),
+            'yolo': state(settings.ENABLE_YOLO, _yolo_model, _yolo_failed)}
+
+
+def preload_models():
+    # Loading weights before accepting traffic avoids spending a request timeout
+    # on downloads and model initialization. Geometry fallback remains available.
+    _get_ocr()
+    _get_yolo()
+
+
 def _decode_image(image_bytes: bytes) -> np.ndarray:
     if not image_bytes or len(image_bytes) > 8 * 1024 * 1024:
         raise ValueError('Screenshot exceeds size limit')
